@@ -52,4 +52,18 @@ nonisolated enum AudioFiles {
     @concurrent static func existing(_ paths: [String]) async -> Set<String> {
         Set(paths.filter { FileManager.default.fileExists(atPath: $0) })
     }
+
+    /// The mount points of the volumes attached right now, like "/Volumes/Music".
+    @concurrent static func mountedVolumes() async -> Set<String> {
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []
+        return Set(urls.map(\.standardizedFileURL.path))
+    }
+
+    /// Whether a path's volume is attached. A file on an ejected disk or an
+    /// unmounted share isn't gone, just away.
+    static func isOnMountedVolume(_ path: String, _ mounted: Set<String>) -> Bool {
+        let parts = path.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: true)
+        guard parts.count >= 2, parts[0] == "Volumes" else { return true }
+        return mounted.contains("/Volumes/\(parts[1])")
+    }
 }

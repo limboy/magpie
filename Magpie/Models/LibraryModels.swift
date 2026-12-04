@@ -24,6 +24,28 @@ nonisolated struct LibraryCollection: Identifiable, Hashable, Codable, Sendable 
     var addedAt: [String: Date] = [:]
     var excluded: Set<String> = []
 
+    init(id: UUID = UUID(), name: String, folders: [String] = [], items: [String] = [],
+         addedAt: [String: Date] = [:], excluded: Set<String> = []) {
+        self.id = id
+        self.name = name
+        self.folders = folders
+        self.items = items
+        self.addedAt = addedAt
+        self.excluded = excluded
+    }
+
+    // Fields missing from an older (or newer) file take their defaults,
+    // rather than failing the whole library.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Collection"
+        folders = try container.decodeIfPresent([String].self, forKey: .folders) ?? []
+        items = try container.decodeIfPresent([String].self, forKey: .items) ?? []
+        addedAt = try container.decodeIfPresent([String: Date].self, forKey: .addedAt) ?? [:]
+        excluded = try container.decodeIfPresent(Set<String>.self, forKey: .excluded) ?? []
+    }
+
     /// The items inside a folder, at any depth, in collection order.
     func items(in folder: String) -> [String] {
         let prefix = folder.hasSuffix("/") ? folder : folder + "/"
@@ -68,8 +90,45 @@ nonisolated struct LibrarySnapshot: Codable, Sendable {
     var selection: SidebarItem?
     var favorites: Set<String> = []
     var playCounts: [String: Int] = [:]
+    /// Only read, from files saved before playback moved to its own file.
+    var positions: [String: Double]?
+    var lastTrackPath: String?
+
+    init(collections: [LibraryCollection], selection: SidebarItem?, favorites: Set<String>, playCounts: [String: Int]) {
+        self.collections = collections
+        self.selection = selection
+        self.favorites = favorites
+        self.playCounts = playCounts
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        collections = try container.decodeIfPresent([LibraryCollection].self, forKey: .collections) ?? []
+        // A selection this version doesn't know isn't worth losing the library over.
+        selection = try? container.decodeIfPresent(SidebarItem.self, forKey: .selection)
+        favorites = try container.decodeIfPresent(Set<String>.self, forKey: .favorites) ?? []
+        playCounts = try container.decodeIfPresent([String: Int].self, forKey: .playCounts) ?? [:]
+        positions = try container.decodeIfPresent([String: Double].self, forKey: .positions)
+        lastTrackPath = try container.decodeIfPresent(String.self, forKey: .lastTrackPath)
+    }
+}
+
+/// Where playback is: written every few seconds while playing, so kept apart
+/// from the (much larger) library.
+nonisolated struct PlaybackSnapshot: Codable, Sendable {
     var positions: [String: Double] = [:]
     var lastTrackPath: String?
+
+    init(positions: [String: Double], lastTrackPath: String?) {
+        self.positions = positions
+        self.lastTrackPath = lastTrackPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        positions = try container.decodeIfPresent([String: Double].self, forKey: .positions) ?? [:]
+        lastTrackPath = try container.decodeIfPresent(String.self, forKey: .lastTrackPath)
+    }
 }
 
 nonisolated struct CachedTrack: Codable, Sendable {

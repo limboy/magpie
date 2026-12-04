@@ -55,7 +55,19 @@ final class PlayerEngine {
     @ObservationIgnored private let player = AVQueuePlayer()
     /// The item for `currentPath`. The player may already have moved past it
     /// by the time we hear it finished.
-    @ObservationIgnored private var playingItem: AVPlayerItem?
+    @ObservationIgnored private var playingItem: AVPlayerItem? {
+        didSet {
+            guard playingItem !== oldValue else { return }
+            statusObservation = playingItem.map { item in
+                Self.observeStatus(item) { [weak self] id, failed in self?.itemStatusChanged(id, failed: failed) }
+            }
+        }
+    }
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    /// Files in a row that couldn't be opened, so a queue of missing files
+    /// stops rather than spins.
+    @ObservationIgnored private var consecutiveFailures = 0
+    private static let maxConsecutiveFailures = 20
     /// The next track, queued behind the current one so it starts without a gap.
     @ObservationIgnored private var upcoming: (item: AVPlayerItem, path: String, fromUpNext: Bool)?
     /// The queue's place: the last song it played. Songs from Up Next don't move it.
@@ -331,7 +343,7 @@ final class PlayerEngine {
     }
 
     private func load(_ path: String, autoplay: Bool, startAt: TimeInterval? = nil) {
-        savePosition(force: true)
+        savePosition(force: true, leaving: true)
         currentPath = path
         library.lastTrackPath = path
         let item = Self.makeItem(path)
@@ -384,9 +396,9 @@ final class PlayerEngine {
         updateNowPlaying()
         // Ready the player backdrop's colors before anyone opens it.
         Task { _ = await ArtworkCache.shared.palette(path) }
-        // And its lyrics, so the player shows them as it slides in. Chapters show the book instead.
+        // And its lyrics, so the player shows them as it slides in. Chapters have none to look up.
         let track = library.track(for: path)
-        if track.duration > 0 { Task { _ = await LyricsCache.shared.load(track) } }
+        if track.duration > 0, ChapterID.parse(path) == nil { Task { _ = await LyricsCache.shared.load(track) } }
     }
 
     private func resumePoint(for path: String) -> TimeInterval? {
@@ -416,8 +428,14 @@ final class PlayerEngine {
     }
 
     /// Positions are into the whole file, so a book resumes in the right chapter.
-    private func savePosition(force: Bool = false) {
+    /// Leaving a short song for another, its place is no use: only the last
+    /// track reopens where it was, and short ones don't resume otherwise.
+    private func savePosition(force: Bool = false, leaving: Bool = false) {
         guard let path = currentPath, !positionSettled else { return }
+        if leaving, library.chapter(path) == nil, duration < Self.resumableDuration {
+            library.setPosition(nil, for: path)
+            return
+        }
         guard force || Date().timeIntervalSince(lastPositionSave) > 5 else { return }
         lastPositionSave = Date()
         let position = fileOffset + currentTime
@@ -484,6 +502,38 @@ final class PlayerEngine {
                 self?.library.saveNow()
             }
         })
+    }
+
+    private func itemStatusChanged(_ id: ObjectIdentifier, failed: Bool) {
+        guard let playingItem, ObjectIdentifier(playingItem) == id else { return }
+        guard failed else {
+            consecutiveFailures = 0
+            return
+        }
+        // The file couldn't be opened (deleted, moved, unreadable). The
+        // player drops it without any end notification and keeps its rate,
+        // so nothing else would notice: move on, or stop after a run of them.
+        consecutiveFailures += 1
+        positionSettled = true
+        guard isPlaying, consecutiveFailures < Self.maxConsecutiveFailures else {
+            player.pause()
+            isPlaying = false
+            updateNowPlayingTime()
+            return
+        }
+        advance(by: 1, automatic: true)
+    }
+
+    // Built outside the main actor: KVO calls back on whatever thread changed it.
+    nonisolated private static func observeStatus(
+        _ item: AVPlayerItem, _ action: @escaping @MainActor @Sendable (ObjectIdentifier, Bool) -> Void
+    ) -> NSKeyValueObservation {
+        let id = ObjectIdentifier(item)
+        return item.observe(\.status, options: [.initial, .new]) { item, _ in
+            let status = item.status
+            guard status != .unknown else { return }
+            Task { @MainActor in action(id, status == .failed) }
+        }
     }
 
     private func itemDidFinish() {

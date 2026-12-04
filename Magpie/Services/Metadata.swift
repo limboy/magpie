@@ -122,10 +122,26 @@ final class ArtworkCache {
     /// Bumped when a file changes on disk, so views showing it reload.
     private(set) var generations: [String: Int] = [:]
 
-    @ObservationIgnored private let images = NSCache<NSString, NSImage>()
+    @ObservationIgnored private let images: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        // Decoded pixels, about 64 MB: plenty for the visible rows and the player.
+        cache.totalCostLimit = 64 << 20
+        return cache
+    }()
     @ObservationIgnored private var palettes: [String: [RGB]] = [:]
     @ObservationIgnored private var inflight: [String: Task<NSImage?, Never>] = [:]
-    @ObservationIgnored private var missing: Set<String> = []
+    @ObservationIgnored private var inflightPalettes: [String: Task<[RGB]?, Never>] = [:]
+    /// Files found without artwork, and when. Looked at again after a while:
+    /// a file still downloading, or a cover image added later, may have some.
+    @ObservationIgnored private var missing: [String: Date] = [:]
+    private static let missingRetry: TimeInterval = 5 * 60
+
+    private func isMissing(_ path: String) -> Bool {
+        guard let since = missing[path] else { return false }
+        if Date().timeIntervalSince(since) < Self.missingRetry { return true }
+        missing[path] = nil
+        return false
+    }
 
     // A book's chapters all share its artwork.
     func generation(_ path: String) -> Int { generations[ChapterID.file(path)] ?? 0 }
@@ -142,7 +158,7 @@ final class ArtworkCache {
         let path = ChapterID.file(path)
         let key = key(path, maxPixel)
         if let image = images.object(forKey: key as NSString) { return image }
-        if missing.contains(path) { return nil }
+        if isMissing(path) { return nil }
         if let task = inflight[key] { return await task.value }
 
         let task = Task<NSImage?, Never> {
@@ -153,9 +169,10 @@ final class ArtworkCache {
         let image = await task.value
         inflight[key] = nil
         if let image {
-            images.setObject(image, forKey: key as NSString)
+            let cost = image.representations.first.map { $0.pixelsWide * $0.pixelsHigh * 4 } ?? 0
+            images.setObject(image, forKey: key as NSString, cost: cost)
         } else {
-            missing.insert(path)
+            missing[path] = Date()
         }
         return image
     }
@@ -165,8 +182,13 @@ final class ArtworkCache {
     func palette(_ path: String) async -> [RGB]? {
         let path = ChapterID.file(path)
         if let palette = palettes[path] { return palette }
-        if missing.contains(path) { return nil }
-        let palette = await MetadataReader.palette(path: path)
+        if isMissing(path) { return nil }
+        // The player starting a track and the backdrop appearing both ask at once.
+        if let task = inflightPalettes[path] { return await task.value }
+        let task = Task<[RGB]?, Never> { await MetadataReader.palette(path: path) }
+        inflightPalettes[path] = task
+        let palette = await task.value
+        inflightPalettes[path] = nil
         if let palette { palettes[path] = palette }
         return palette
     }
@@ -174,7 +196,7 @@ final class ArtworkCache {
     /// Drops everything known about files that changed on disk.
     func invalidate(_ paths: some Sequence<String>) {
         for path in paths {
-            missing.remove(path)
+            missing[path] = nil
             palettes[path] = nil
             generations[path, default: 0] += 1
         }

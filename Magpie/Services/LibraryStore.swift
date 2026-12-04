@@ -5,6 +5,7 @@ import Observation
 final class LibraryStore {
     var collections: [LibraryCollection] = [] {
         didSet {
+            revision &+= 1
             scheduleSave()
             watcher.watch(collections.flatMap(\.folders))
             updateFolderTrees()
@@ -23,19 +24,37 @@ final class LibraryStore {
     /// What the song list (and the window's title) shows: the selection,
     /// once the sidebar has drawn it.
     private(set) var listSelection: SidebarItem?
-    private(set) var favorites: Set<String> = [] { didSet { scheduleSave() } }
-    private(set) var playCounts: [String: Int] = [:] { didSet { scheduleSave() } }
-    private(set) var tracks: [String: Track] = [:]
+    private(set) var favorites: Set<String> = [] {
+        didSet {
+            revision &+= 1
+            scheduleSave()
+        }
+    }
+    private(set) var playCounts: [String: Int] = [:] {
+        didSet {
+            revision &+= 1
+            scheduleSave()
+        }
+    }
+    private(set) var tracks: [String: Track] = [:] { didSet { revision &+= 1 } }
     private(set) var isLoadingMetadata = false
+    /// Bumped whenever what the song list shows from the library (collections,
+    /// tracks, favorites, play counts) changes, so it can cache its rows.
+    private(set) var revision = 0
 
     // Written often by the player and never displayed, so not observed.
-    @ObservationIgnored var lastTrackPath: String? { didSet { scheduleSave() } }
+    @ObservationIgnored var lastTrackPath: String? { didSet { schedulePlaybackSave() } }
     @ObservationIgnored private(set) var positions: [String: Double] = [:]
 
     @ObservationIgnored private var modified: [String: Date] = [:]
     @ObservationIgnored private var loading: Set<String> = []
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var metadataSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var playbackSaveTask: Task<Void, Never>?
+    /// When reads that found no usable metadata happened, so they aren't
+    /// retried on every refresh.
+    @ObservationIgnored private var failedReads: [String: Date] = [:]
+    @ObservationIgnored private var mountObserver: NSObjectProtocol?
     @ObservationIgnored private var isRestoring = false
     @ObservationIgnored private let watcher = FolderWatcher()
     @ObservationIgnored private var pendingChanges: Set<String> = []
@@ -43,6 +62,10 @@ final class LibraryStore {
 
     nonisolated private static let libraryFile = "library.json"
     nonisolated private static let metadataFile = "metadata.json"
+    nonisolated private static let playbackFile = "playback.json"
+    /// How long a file that couldn't be read is left alone, unless it changes.
+    /// Some files (like iCloud downloads) become readable without a new date.
+    private static let failedReadRetry: TimeInterval = 10 * 60
 
     init() {
         isRestoring = true
@@ -51,8 +74,17 @@ final class LibraryStore {
             selection = snapshot.selection
             favorites = snapshot.favorites
             playCounts = snapshot.playCounts
-            positions = snapshot.positions
+        }
+        if let playback = Storage.read(PlaybackSnapshot.self, from: Self.playbackFile) {
+            positions = playback.positions
+            lastTrackPath = playback.lastTrackPath
+        } else if let snapshot = Storage.read(LibrarySnapshot.self, from: Self.libraryFile),
+                  snapshot.positions != nil || snapshot.lastTrackPath != nil {
+            // Saved before playback had its own file: move it over before the
+            // library is next saved without it.
+            positions = snapshot.positions ?? [:]
             lastTrackPath = snapshot.lastTrackPath
+            Storage.save(playback, to: Self.playbackFile)
         }
         if let cache = Storage.read([String: CachedTrack].self, from: Self.metadataFile) {
             tracks = cache.mapValues(\.track)
@@ -65,6 +97,12 @@ final class LibraryStore {
 
         watcher.onChange = { [weak self] paths in self?.foldersChanged(paths) }
         watcher.watch(collections.flatMap(\.folders))
+        // A disk or share coming back brings its collections' songs with it.
+        mountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { _ = Task { await self?.refresh() } }
+        }
         Task { await refresh() }
     }
 
@@ -159,7 +197,7 @@ final class LibraryStore {
 
     func setPosition(_ position: Double?, for path: String) {
         positions[ChapterID.file(path)] = position
-        scheduleSave()
+        schedulePlaybackSave()
     }
 
     /// Asks for folders and turns each into a new collection.
@@ -258,12 +296,13 @@ final class LibraryStore {
     }
 
     /// Collects FSEvents for a moment, then rescans only the collections they touch.
-    private func foldersChanged(_ paths: [String]) {
-        // Ignore noise like .DS_Store or lyric files; directories (no extension) can be renames.
-        let relevant = paths.filter { path in
-            let ext = (path as NSString).pathExtension.lowercased()
-            return ext.isEmpty || AudioFiles.extensions.contains(ext)
-        }
+    private func foldersChanged(_ changes: [FolderWatcher.Change]) {
+        // Ignore noise like .DS_Store or lyric files. Folders count whatever
+        // their name: one moved in or out (say "Mr.Children") brings or takes
+        // its songs without an event for each.
+        let relevant = changes.filter { change in
+            change.isFolder || AudioFiles.extensions.contains((change.path as NSString).pathExtension.lowercased())
+        }.map(\.path)
         guard !relevant.isEmpty else { return }
         pendingChanges.formUnion(relevant)
         changeTask?.cancel()
@@ -287,14 +326,23 @@ final class LibraryStore {
     /// have their metadata re-read.
     func refresh(_ ids: Set<UUID>? = nil) async {
         let targets = collections.filter { ids?.contains($0.id) ?? true }
+        let mounted = await AudioFiles.mountedVolumes()
         for collection in targets {
             let scanned = await AudioFiles.scan(collection.folders.map { URL(fileURLWithPath: $0) })
             let alive = await AudioFiles.existing(collection.items)
             guard let index = collections.firstIndex(where: { $0.id == collection.id }) else { continue }
             var updated = collections[index]
             let known = Set(updated.items)
+            let found = Set(scanned)
             let now = Date()
-            updated.items.removeAll { !alive.contains($0) && !scanned.contains($0) }
+            // Songs on a disk that isn't attached stay: they're away, not deleted.
+            let gone = Set(updated.items.filter {
+                !alive.contains($0) && !found.contains($0) && AudioFiles.isOnMountedVolume($0, mounted)
+            })
+            if !gone.isEmpty {
+                updated.items.removeAll { gone.contains($0) }
+                for path in gone { updated.addedAt[path] = nil }
+            }
             for path in scanned where !known.contains(path) && !updated.excluded.contains(path) {
                 updated.items.append(path)
                 updated.addedAt[path] = now
@@ -312,8 +360,13 @@ final class LibraryStore {
 
     func loadMetadata(_ paths: [String]) async {
         let candidates = Array(Set(paths).subtracting(loading))
-        // Retry incomplete reads even when the file on disk hasn't changed.
-        let known = modified.filter { tracks[$0.key]?.hasLoadedMetadata == true }
+        // Retry incomplete reads even when the file on disk hasn't changed,
+        // but not on every refresh: only once a while has passed.
+        let now = Date()
+        let known = modified.filter { entry in
+            if tracks[entry.key]?.hasLoadedMetadata == true { return true }
+            return failedReads[entry.key].map { now.timeIntervalSince($0) < Self.failedReadRetry } ?? false
+        }
         let stale = await MetadataReader.stale(candidates, known: known)
         guard !stale.isEmpty else { return }
         loading.formUnion(stale)
@@ -332,15 +385,21 @@ final class LibraryStore {
                 guard let path = pending.next() else { break }
                 group.addTask { await MetadataReader.read(path: path) }
             }
+            // Shown a few times a second rather than every so many files:
+            // each update redraws the song list, and costs more the bigger
+            // the library already is.
             var batch: [CachedTrack] = []
+            let clock = ContinuousClock()
+            var lastApplied = clock.now
             for await result in group {
                 batch.append(result)
                 if let path = pending.next() {
                     group.addTask { await MetadataReader.read(path: path) }
                 }
-                if batch.count >= 50 {
+                if clock.now - lastApplied >= .milliseconds(400) {
                     apply(batch)
                     batch.removeAll()
+                    lastApplied = clock.now
                 }
             }
             apply(batch)
@@ -349,21 +408,27 @@ final class LibraryStore {
 
     private func apply(_ batch: [CachedTrack]) {
         guard !batch.isEmpty else { return }
+        let now = Date()
         var updated = tracks
         for entry in batch {
-            updated[entry.track.path] = entry.track
-            modified[entry.track.path] = entry.modified
+            let path = entry.track.path
+            updated[path] = entry.track
+            modified[path] = entry.modified
+            failedReads[path] = entry.track.hasLoadedMetadata ? nil : now
         }
         tracks = updated
     }
 
     // MARK: Persistence
 
+    // Snapshots are cheap copies; encoding and writing happen off the main thread.
+
     private var snapshot: LibrarySnapshot {
-        LibrarySnapshot(
-            collections: collections, selection: selection, favorites: favorites,
-            playCounts: playCounts, positions: positions, lastTrackPath: lastTrackPath
-        )
+        LibrarySnapshot(collections: collections, selection: selection, favorites: favorites, playCounts: playCounts)
+    }
+
+    private var playback: PlaybackSnapshot {
+        PlaybackSnapshot(positions: positions, lastTrackPath: lastTrackPath)
     }
 
     private func scheduleSave() {
@@ -371,8 +436,20 @@ final class LibraryStore {
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let data = Storage.encode(snapshot) else { return }
-            Task.detached(priority: .utility) { Storage.write(data, to: Self.libraryFile) }
+            guard !Task.isCancelled else { return }
+            saveTask = nil
+            Storage.save(snapshot, to: Self.libraryFile)
+        }
+    }
+
+    private func schedulePlaybackSave() {
+        guard !isRestoring else { return }
+        playbackSaveTask?.cancel()
+        playbackSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            playbackSaveTask = nil
+            Storage.save(playback, to: Self.playbackFile)
         }
     }
 
@@ -381,18 +458,41 @@ final class LibraryStore {
         metadataSaveTask = Task {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
-            let cache = tracks.reduce(into: [String: CachedTrack]()) { result, entry in
-                if let date = modified[entry.key] { result[entry.key] = CachedTrack(track: entry.value, modified: date) }
-            }
-            guard let data = Storage.encode(cache) else { return }
-            Task.detached(priority: .utility) { Storage.write(data, to: Self.metadataFile) }
+            metadataSaveTask = nil
+            saveMetadata(now: false)
         }
     }
 
-    /// Writes immediately; used when the app is about to quit.
+    /// Caches metadata for the files still in a collection; files that were
+    /// removed or deleted drop out.
+    private func saveMetadata(now: Bool) {
+        let tracks = tracks, modified = modified, collections = collections
+        let make: @Sendable () -> [String: CachedTrack] = {
+            let kept = Set(collections.flatMap(\.items).map(ChapterID.file))
+            var cache: [String: CachedTrack] = [:]
+            for (path, track) in tracks where kept.contains(path) {
+                if let date = modified[path] { cache[path] = CachedTrack(track: track, modified: date) }
+            }
+            return cache
+        }
+        if now { Storage.saveNow(make(), to: Self.metadataFile) } else { Storage.save(to: Self.metadataFile, make) }
+    }
+
+    /// Writes whatever is waiting, before returning; used when the app is about to quit.
     func saveNow() {
-        saveTask?.cancel()
-        if let data = Storage.encode(snapshot) { Storage.write(data, to: Self.libraryFile) }
+        if saveTask != nil {
+            saveTask?.cancel()
+            saveTask = nil
+            Storage.saveNow(snapshot, to: Self.libraryFile)
+        }
+        playbackSaveTask?.cancel()
+        playbackSaveTask = nil
+        Storage.saveNow(playback, to: Self.playbackFile)
+        if metadataSaveTask != nil {
+            metadataSaveTask?.cancel()
+            metadataSaveTask = nil
+            saveMetadata(now: true)
+        }
     }
 }
 

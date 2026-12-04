@@ -24,6 +24,8 @@ nonisolated enum LyricsService {
     }
 
     private static let userAgent = "Magpie (https://github.com/limboy/magpie)"
+    /// How far a search result's length may be from the track's, in seconds.
+    private static let durationTolerance: Double = 5
 
     private static let cacheDirectory: URL = {
         let url = Storage.directory.appendingPathComponent("lyrics", isDirectory: true)
@@ -32,6 +34,9 @@ nonisolated enum LyricsService {
     }()
 
     @concurrent static func lyrics(for track: Track) async -> Lyrics {
+        // An audiobook chapter has no song to look up, and a book's .lrc is
+        // timed against the whole file rather than the chapter.
+        guard ChapterID.parse(track.path) == nil else { return .none }
         let sidecar = track.url.deletingPathExtension().appendingPathExtension("lrc")
         if let data = try? Data(contentsOf: sidecar), let text = decode(data) {
             // Timed lines play in sync; an .lrc without timestamps shows as plain text.
@@ -79,12 +84,20 @@ nonisolated enum LyricsService {
         }
 
         // 2. Fuzzy search, preferring synced lyrics with the closest duration.
+        // With no artist the title is often just the file name; only a
+        // matching length makes a result believable, so don't guess without one.
+        if track.artist.isEmpty && duration == nil { return Record() }
         var items = [URLQueryItem(name: "track_name", value: track.title)]
         if !track.artist.isEmpty { items.append(URLQueryItem(name: "artist_name", value: track.artist)) }
         switch await request([Record].self, path: "search", items: items) {
         case .success(let list?):
             let best = list
                 .filter { $0.syncedLyrics != nil || $0.plainLyrics != nil }
+                .filter { record in
+                    // Another song of the same name runs a different length.
+                    guard let duration, let length = record.duration else { return !track.artist.isEmpty }
+                    return abs(length - Double(duration)) <= Self.durationTolerance
+                }
                 .min { a, b in
                     if (a.syncedLyrics != nil) != (b.syncedLyrics != nil) { return a.syncedLyrics != nil }
                     guard let duration else { return false }

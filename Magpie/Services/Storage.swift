@@ -42,16 +42,46 @@ nonisolated enum Storage {
 
     static func url(_ name: String) -> URL { directory.appendingPathComponent(name) }
 
+    /// Reads a saved file. One that exists but can't be decoded is moved
+    /// aside first, so the next save can't overwrite the user's data with an
+    /// empty library.
     static func read<T: Decodable>(_ type: T.Type, from name: String) -> T? {
         guard let data = try? Data(contentsOf: url(name)) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            NSLog("Magpie: couldn't read \(name), keeping a copy: \(error)")
+            let stamp = Int(Date().timeIntervalSince1970)
+            try? FileManager.default.moveItem(at: url(name), to: url("\(name).unreadable-\(stamp)"))
+            return nil
+        }
     }
 
-    static func encode<T: Encodable>(_ value: T) -> Data? {
-        try? JSONEncoder().encode(value)
+    /// Saves run one at a time, in order, so an older snapshot can never
+    /// land on top of a newer one.
+    private static let queue = DispatchQueue(label: "com.limboy.magpie.storage", qos: .utility)
+
+    /// Encodes and writes off the main thread.
+    static func save(_ value: any Encodable & Sendable, to name: String) {
+        queue.async { write(value, to: name) }
     }
 
-    static func write(_ data: Data, to name: String) {
-        try? data.write(to: url(name), options: .atomic)
+    /// Builds the value off the main thread too, then saves it.
+    static func save(to name: String, _ make: @escaping @Sendable () -> any Encodable) {
+        queue.async { write(make(), to: name) }
+    }
+
+    /// Encodes and writes before returning, after any saves already queued;
+    /// used when the app is about to quit.
+    static func saveNow(_ value: any Encodable & Sendable, to name: String) {
+        queue.sync { write(value, to: name) }
+    }
+
+    private static func write(_ value: any Encodable, to name: String) {
+        do {
+            try JSONEncoder().encode(value).write(to: url(name), options: .atomic)
+        } catch {
+            NSLog("Magpie: couldn't save \(name): \(error)")
+        }
     }
 }

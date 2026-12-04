@@ -3,7 +3,14 @@ import Foundation
 
 /// Reports file-level changes under a set of folders, via FSEvents.
 final class FolderWatcher {
-    var onChange: ([String]) -> Void = { _ in }
+    struct Change {
+        let path: String
+        /// A folder, or something that may hold many files at once (a mount,
+        /// the watched folder itself, a burst FSEvents couldn't itemize).
+        let isFolder: Bool
+    }
+
+    var onChange: ([Change]) -> Void = { _ in }
 
     private var stream: FSEventStreamRef?
     private var paths: [String] = []
@@ -41,7 +48,7 @@ final class FolderWatcher {
 
     isolated deinit { stop() }
 
-    fileprivate func receive(_ paths: [String]) { onChange(paths) }
+    fileprivate func receive(_ changes: [Change]) { onChange(changes) }
 }
 
 // A plain C callback; the stream is scheduled on the main queue.
@@ -52,6 +59,13 @@ nonisolated private func folderWatcherCallback(
 ) {
     guard let info else { return }
     let paths = (Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String]) ?? []
+    let folderFlags = FSEventStreamEventFlags(
+        kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount
+            | kFSEventStreamEventFlagUnmount | kFSEventStreamEventFlagMustScanSubDirs
+    )
+    let changes = paths.enumerated().map { index, path in
+        FolderWatcher.Change(path: path, isFolder: index < count && flags[index] & folderFlags != 0)
+    }
     let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
-    MainActor.assumeIsolated { watcher.receive(paths) }
+    MainActor.assumeIsolated { watcher.receive(changes) }
 }

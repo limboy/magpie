@@ -23,6 +23,25 @@ struct TrackListView: View {
     @Environment(AppState.self) private var ui
 
     @State private var selection = Set<String>()
+    @State private var cache = RowCache()
+
+    /// Everything the rows are built from. Clicking a row or the player
+    /// moving on redraws the list, but needn't rebuild and re-sort them.
+    private struct RowKey: Equatable {
+        let revision: Int
+        let item: SidebarItem?
+        let openBook: String?
+        let query: String
+        let scope: SearchScope
+        let sortKey: SortKey
+        let sortAscending: Bool
+        let onlyFavorites: Bool
+    }
+
+    private final class RowCache {
+        var key: RowKey?
+        var rows: [TrackRow] = []
+    }
 
     private static func comparator(_ key: SortKey, ascending: Bool) -> KeyPathComparator<TrackRow> {
         let order: SortOrder = ascending ? .forward : .reverse
@@ -38,9 +57,22 @@ struct TrackListView: View {
     }
 
     private var rows: [TrackRow] {
-        let item = library.listSelection
-        let query = ui.searchText.trimmingCharacters(in: .whitespaces)
-        if let book = ui.openBook {
+        let key = RowKey(
+            revision: library.revision, item: library.listSelection, openBook: ui.openBook,
+            query: ui.searchText.trimmingCharacters(in: .whitespaces), scope: ui.searchScope,
+            sortKey: ui.sortKey, sortAscending: ui.sortAscending, onlyFavorites: ui.onlyFavorites
+        )
+        if cache.key == key { return cache.rows }
+        let rows = buildRows(key)
+        cache.key = key
+        cache.rows = rows
+        return rows
+    }
+
+    private func buildRows(_ key: RowKey) -> [TrackRow] {
+        let item = key.item
+        let query = key.query
+        if let book = key.openBook {
             // Every chapter shares the book's artist and album, so "All"
             // looks only at chapter titles.
             let scope = ui.searchScope == .all ? .title : ui.searchScope
