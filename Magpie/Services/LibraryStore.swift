@@ -7,8 +7,11 @@ final class LibraryStore {
         didSet {
             scheduleSave()
             watcher.watch(collections.flatMap(\.folders))
+            updateFolderTrees()
         }
     }
+    /// Each collection's subfolders, for the sidebar.
+    private(set) var folderTrees: [UUID: [FolderNode]] = [:]
     var selection: SidebarItem? {
         didSet {
             scheduleSave()
@@ -56,6 +59,7 @@ final class LibraryStore {
             modified = cache.mapValues(\.modified)
         }
         if selection == nil, let first = collections.first { selection = .collection(first.id) }
+        updateFolderTrees()
         listSelection = selection
         isRestoring = false
 
@@ -107,6 +111,8 @@ final class LibraryStore {
             }
         case .collection(let id):
             return collection(id)?.items ?? []
+        case .folder(let id, let folder):
+            return collection(id)?.items(in: folder) ?? []
         case nil:
             return []
         }
@@ -116,12 +122,13 @@ final class LibraryStore {
         switch item {
         case .favorites: "Favorites"
         case .collection(let id): collection(id)?.name ?? "Magpie"
+        case .folder(_, let folder): (folder as NSString).lastPathComponent
         case nil: "Magpie"
         }
     }
 
     func addedDate(_ path: String, in item: SidebarItem?) -> Date? {
-        if case .collection(let id) = item { return collection(id)?.addedAt[path] }
+        if let id = item?.collectionID { return collection(id)?.addedAt[path] }
         return collections.lazy.compactMap { $0.addedAt[path] }.first
     }
 
@@ -234,8 +241,19 @@ final class LibraryStore {
 
     func deleteCollection(_ id: UUID) {
         collections.removeAll { $0.id == id }
-        if selection == .collection(id) {
+        if selection?.collectionID == id {
             selection = collections.first.map { .collection($0.id) }
+        }
+    }
+
+    /// Rebuilds the sidebar's folder trees, and moves the selection up to its
+    /// collection if its folder is gone.
+    private func updateFolderTrees() {
+        let trees = Dictionary(uniqueKeysWithValues: collections.map { ($0.id, $0.folderTree) })
+        if trees != folderTrees { folderTrees = trees }
+        if case .folder(let id, let folder) = selection, let collection = collection(id),
+           collection.items(in: folder).isEmpty {
+            selection = .collection(id)
         }
     }
 

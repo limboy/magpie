@@ -3,6 +3,15 @@ import Foundation
 nonisolated enum SidebarItem: Hashable, Codable, Sendable {
     case favorites
     case collection(UUID)
+    /// A folder inside a collection's folders, by its path.
+    case folder(UUID, String)
+
+    var collectionID: UUID? {
+        switch self {
+        case .favorites: nil
+        case .collection(let id), .folder(let id, _): id
+        }
+    }
 }
 
 /// A named group of audio files. Folders are watched: rescanning picks up new
@@ -14,6 +23,44 @@ nonisolated struct LibraryCollection: Identifiable, Hashable, Codable, Sendable 
     var items: [String] = []
     var addedAt: [String: Date] = [:]
     var excluded: Set<String> = []
+
+    /// The items inside a folder, at any depth, in collection order.
+    func items(in folder: String) -> [String] {
+        let prefix = folder.hasSuffix("/") ? folder : folder + "/"
+        return items.filter { $0.hasPrefix(prefix) }
+    }
+
+    /// The folders that hold its items, as a tree. With one folder, its
+    /// subfolders are the top level; with several, each folder is.
+    var folderTree: [FolderNode] {
+        guard !folders.isEmpty else { return [] }
+        var children: [String: Set<String>] = [:]
+        for item in items {
+            guard let root = folders.first(where: { item.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }) else { continue }
+            var folder = (item as NSString).deletingLastPathComponent
+            // Walk up to the root; once a link is known, so are those above it.
+            while folder.count > root.count {
+                let parent = (folder as NSString).deletingLastPathComponent
+                guard children[parent, default: []].insert(folder).inserted else { break }
+                folder = parent
+            }
+        }
+        func nodes(under folder: String) -> [FolderNode] {
+            (children[folder] ?? [])
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { FolderNode(path: $0, children: nodes(under: $0)) }
+        }
+        if folders.count == 1 { return nodes(under: folders[0]) }
+        return folders.map { FolderNode(path: $0, children: nodes(under: $0)) }
+    }
+}
+
+nonisolated struct FolderNode: Identifiable, Hashable, Sendable {
+    let path: String
+    let children: [FolderNode]
+
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
 }
 
 nonisolated struct LibrarySnapshot: Codable, Sendable {

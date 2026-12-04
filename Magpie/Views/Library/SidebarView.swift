@@ -5,6 +5,8 @@ struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
     @State private var renaming: UUID?
     @State private var draftName = ""
+    /// Expanded collections and folders, one key per line.
+    @AppStorage("sidebarExpanded") private var expandedKeys = ""
     @FocusState private var listFocused: Bool
     @FocusState private var renameFocused: Bool
 
@@ -17,14 +19,16 @@ struct SidebarView: View {
             }
             Section("Collections") {
                 ForEach(library.collections) { collection in
-                    row(collection)
-                        .tag(SidebarItem.collection(collection.id))
-                        // Dropping onto a collection adds to it.
-                        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                            Task { await library.add(await Self.fileURLs(providers), to: collection.id) }
-                            return true
+                    let tree = library.folderTrees[collection.id] ?? []
+                    if tree.isEmpty {
+                        collectionRow(collection)
+                    } else {
+                        DisclosureGroup(isExpanded: expansion(collection.id.uuidString)) {
+                            folderRows(tree, in: collection.id)
+                        } label: {
+                            collectionRow(collection)
                         }
-                        .contextMenu { menu(for: collection) }
+                    }
                 }
                 // Between rows and the empty space below them. The List's
                 // table view takes every drag over it, so the List-level
@@ -76,6 +80,58 @@ struct SidebarView: View {
             Text(title).fontWeight(isBold ? .bold : .regular)
         } icon: {
             Image(systemName: systemImage)
+        }
+    }
+
+    private func collectionRow(_ collection: LibraryCollection) -> some View {
+        row(collection)
+            .tag(SidebarItem.collection(collection.id))
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in addDrop(providers, to: collection.id) }
+            .contextMenu { menu(for: collection) }
+    }
+
+    /// A collection's subfolders, each opening onto its own.
+    private func folderRows(_ nodes: [FolderNode], in id: UUID) -> AnyView {
+        AnyView(ForEach(nodes) { node in
+            if node.children.isEmpty {
+                folderRow(node, in: id)
+            } else {
+                DisclosureGroup(isExpanded: expansion(id.uuidString + node.path)) {
+                    folderRows(node.children, in: id)
+                } label: {
+                    folderRow(node, in: id)
+                }
+            }
+        })
+    }
+
+    private func folderRow(_ node: FolderNode, in id: UUID) -> some View {
+        let item = SidebarItem.folder(id, node.path)
+        return Self.label(node.name, systemImage: "folder", isBold: library.selection == item)
+            .tag(item)
+            .onDrop(of: [.fileURL], isTargeted: nil) { providers in addDrop(providers, to: id) }
+            .contextMenu {
+                Button("Show in Finder") { library.revealInFinder([node.path]) }
+                Divider()
+                Button("Remove from Collection", role: .destructive) {
+                    library.remove(Set(library.collection(id)?.items(in: node.path) ?? []), from: id)
+                }
+            }
+    }
+
+    /// Dropping onto a collection, or a folder in it, adds to the collection.
+    private func addDrop(_ providers: [NSItemProvider], to id: UUID) -> Bool {
+        Task { await library.add(await Self.fileURLs(providers), to: id) }
+        return true
+    }
+
+    private func expansion(_ key: String) -> Binding<Bool> {
+        Binding {
+            expandedKeys.split(separator: "\n").contains { $0 == key }
+        } set: { isExpanded in
+            var keys = Set(expandedKeys.split(separator: "\n").map(String.init))
+            if isExpanded { keys.insert(key) } else { keys.remove(key) }
+            expandedKeys = keys.sorted().joined(separator: "\n")
         }
     }
 

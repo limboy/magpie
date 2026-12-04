@@ -92,7 +92,7 @@ struct TrackListView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            if case .collection(let id) = library.listSelection {
+            if let id = library.listSelection?.collectionID {
                 Task { await library.add(urls, to: id) }
             } else {
                 Task { await library.addCollections(from: urls) }
@@ -191,7 +191,7 @@ struct TrackListView: View {
             entries += [.item("Get Info") { ui.infoPath = first }]
         }
         entries += [.item("Show in Finder") { library.revealInFinder(Array(selected)) }]
-        if !inBook, case .collection(let collectionID) = library.listSelection {
+        if !inBook, let collectionID = library.listSelection?.collectionID {
             entries += [.separator, .item("Remove from Collection") { library.remove(selected, from: collectionID) }]
         }
         return entries
