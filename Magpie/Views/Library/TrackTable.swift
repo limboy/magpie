@@ -444,11 +444,11 @@ final class TrackCellView: NSTableCellView {
 
         switch column {
         case .number:
-            if isCurrent {
+            if isCurrent && isPlaying {
                 label.isHidden = true
                 symbol.isHidden = false
                 symbol.image = Self.nowPlaying
-                if isPlaying { symbol.addSymbolEffect(.variableColor.iterative.dimInactiveLayers) }
+                symbol.addSymbolEffect(.variableColor.iterative.dimInactiveLayers)
             } else {
                 label.font = Self.digits
                 label.textColor = .tertiaryLabelColor

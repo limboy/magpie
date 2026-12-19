@@ -41,6 +41,8 @@ struct TrackListView: View {
     private final class RowCache {
         var key: RowKey?
         var rows: [TrackRow] = []
+        var queueKey: RowKey?
+        var queueIDs: [String] = []
     }
 
     private static func comparator(_ key: SortKey, ascending: Bool) -> KeyPathComparator<TrackRow> {
@@ -75,9 +77,9 @@ struct TrackListView: View {
         if let book = key.openBook {
             // Every chapter shares the book's artist and album, so "All"
             // looks only at chapter titles.
-            let scope = ui.searchScope == .all ? .title : ui.searchScope
+            let scope = key.scope == .all ? .title : key.scope
             let rows = library.chapterIDs(book).enumerated().compactMap { index, id -> TrackRow? in
-                if ui.onlyFavorites && !library.isFavorite(id) { return nil }
+                if key.onlyFavorites && !library.isFavorite(id) { return nil }
                 let chapter = library.track(for: id)
                 if !query.isEmpty, !scope.matches(chapter, query) { return nil }
                 return TrackRow(
@@ -85,19 +87,36 @@ struct TrackListView: View {
                     added: .distantPast, order: index
                 )
             }
-            return rows.sorted(using: Self.comparator(ui.sortKey, ascending: ui.sortAscending))
+            return rows.sorted(using: Self.comparator(key.sortKey, ascending: key.sortAscending))
         }
         let rows = library.paths(for: item).enumerated().compactMap { index, path -> TrackRow? in
-            if ui.onlyFavorites && !library.hasFavorite(path) { return nil }
+            if key.onlyFavorites && !library.hasFavorite(path) { return nil }
             let track = library.track(for: path)
-            if !query.isEmpty, !ui.searchScope.matches(track, query) { return nil }
+            if !query.isEmpty, !key.scope.matches(track, query) { return nil }
             let kind: TrackRow.Kind = track.isBook ? .book : ChapterID.parse(path) != nil ? .chapter : .song
             return TrackRow(
                 track: track, kind: kind, plays: library.plays(path), isFavorite: library.isFavorite(path),
                 added: library.addedDate(path, in: item) ?? .distantPast, order: index
             )
         }
-        return rows.sorted(using: Self.comparator(ui.sortKey, ascending: ui.sortAscending))
+        return rows.sorted(using: Self.comparator(key.sortKey, ascending: key.sortAscending))
+    }
+
+    /// The ids a play from this list queues: the list without the search.
+    /// Searching only narrows what the list shows, so clearing it shouldn't
+    /// leave the queue stuck on the results it found.
+    private func queueIDs(fallback ids: [String]) -> [String] {
+        guard !ui.searchText.trimmingCharacters(in: .whitespaces).isEmpty else { return ids }
+        let key = RowKey(
+            revision: library.revision, item: library.listSelection, openBook: ui.openBook,
+            query: "", scope: .all, sortKey: ui.sortKey, sortAscending: ui.sortAscending,
+            onlyFavorites: ui.onlyFavorites
+        )
+        if cache.queueKey == key { return cache.queueIDs }
+        let ids = buildRows(key).map(\.id)
+        cache.queueKey = key
+        cache.queueIDs = ids
+        return ids
     }
 
     var body: some View {
@@ -194,7 +213,7 @@ struct TrackListView: View {
         if ui.openBook == nil, ChapterID.parse(id) == nil, library.book(id) != nil {
             ui.openBook = id
         } else {
-            player.play(id, in: ids)
+            player.play(id, in: queueIDs(fallback: ids))
         }
     }
 
@@ -210,7 +229,7 @@ struct TrackListView: View {
         }
         if let firstSong = ordered.first {
             entries += [
-                .item("Play") { player.play(firstSong, in: ids) },
+                .item("Play") { player.play(firstSong, in: queueIDs(fallback: ids)) },
                 .item("Play Next") { player.playNext(ordered) },
                 .item("Add to Queue") { player.addToQueue(ordered) },
                 .separator,
