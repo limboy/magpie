@@ -30,12 +30,6 @@ struct SidebarView: View {
                         }
                     }
                 }
-                // Between rows and the empty space below them. The List's
-                // table view takes every drag over it, so the List-level
-                // onDrop never sees these; without this they're refused.
-                .onInsert(of: [.fileURL]) { _, providers in
-                    Task { await library.addCollections(from: await Self.fileURLs(providers)) }
-                }
             }
         }
         .focused($listFocused)
@@ -53,7 +47,11 @@ struct SidebarView: View {
                     .padding(.vertical, 10)
             }
         }
-        // Dropping outside the list's rows makes new collections.
+        // Dropping outside a collection or folder row makes new collections.
+        // Avoid `.onInsert` on the ForEach above: macOS SwiftUI's
+        // OutlineListCoordinator crashes (index -1 out of bounds) when
+        // performing a drop insertion on a List containing a collapsed
+        // DisclosureGroup.
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             Task { await library.addCollections(from: await Self.fileURLs(providers)) }
             return true
@@ -68,7 +66,7 @@ struct SidebarView: View {
             let url = await withCheckedContinuation { continuation in
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
             }
-            if let url { urls.append(url) }
+            if let url, url.isFileURL { urls.append(url.standardizedFileURL) }
         }
         return urls
     }
@@ -85,6 +83,7 @@ struct SidebarView: View {
 
     private func collectionRow(_ collection: LibraryCollection) -> some View {
         row(collection)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .tag(SidebarItem.collection(collection.id))
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in addDrop(providers, to: collection.id) }
             .contextMenu { menu(for: collection) }
@@ -108,6 +107,7 @@ struct SidebarView: View {
     private func folderRow(_ node: FolderNode, in id: UUID) -> some View {
         let item = SidebarItem.folder(id, node.path)
         return Self.label(node.name, systemImage: "folder", isBold: library.selection == item)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .tag(item)
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in addDrop(providers, to: id) }
             .contextMenu {
