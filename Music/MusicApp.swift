@@ -14,18 +14,23 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct MusicApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var library = Library()
+    @State private var library: Library
     @State private var lyrics = LyricsService()
     @State private var downloads: Downloads
     @State private var connectivity: Connectivity
     @State private var player: Player
+    @State private var radio: Radio
 
     init() {
+        let library = Library()
         let downloads = Downloads()
         let connectivity = Connectivity()
+        let player = Player(downloads: downloads, connectivity: connectivity)
+        _library = State(initialValue: library)
         _downloads = State(initialValue: downloads)
         _connectivity = State(initialValue: connectivity)
-        _player = State(initialValue: Player(downloads: downloads, connectivity: connectivity))
+        _player = State(initialValue: player)
+        _radio = State(initialValue: Radio(player: player, library: library))
     }
 
     var body: some Scene {
@@ -33,6 +38,7 @@ struct MusicApp: App {
             RootView()
                 .environment(library)
                 .environment(player)
+                .environment(radio)
                 .environment(lyrics)
                 .environment(downloads)
                 .environment(connectivity)
@@ -61,6 +67,7 @@ struct RootView: View {
                 }
             }
             .animation(.spring(duration: 0.5, bounce: 0.2), value: player.current == nil)
+            .radioAlert(enabled: !showPlayer)
             .fullScreenCover(isPresented: $showPlayer) {
                 NowPlayingView()
                     .navigationTransition(.zoom(sourceID: "nowPlaying", in: transition))

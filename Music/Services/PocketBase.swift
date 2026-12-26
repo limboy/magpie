@@ -1,7 +1,7 @@
 import Foundation
 
 /// Minimal client for the public `music` collection on pb.limboy.me.
-enum PocketBase {
+nonisolated enum PocketBase {
     static let base = URL(string: "https://pb.limboy.me")!
     static let collection = "music"
 

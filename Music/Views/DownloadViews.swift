@@ -44,13 +44,15 @@ struct DownloadBadge: View {
     }
 }
 
-/// Context-menu items for one track.
+/// Download items of a track's context menu. Songs from Radio aren't in the library, so they have none.
 struct DownloadMenuItems: View {
     let track: Track
     @Environment(Downloads.self) private var downloads
 
     var body: some View {
         switch downloads.state(for: track) {
+        case _ where track.remote != nil:
+            EmptyView()
         case .none, .failed:
             Button("Download", systemImage: "arrow.down.circle") { downloads.download([track]) }
         case .queued, .downloading:

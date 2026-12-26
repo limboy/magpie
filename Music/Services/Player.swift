@@ -10,16 +10,36 @@ final class Player {
     private(set) var isPlaying = false
     private(set) var currentTime: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
-    private(set) var isBuffering = false
+    private(set) var isRadio = false
     private(set) var isShuffled = UserDefaults.standard.bool(forKey: Player.shuffleKey)
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var upNext: [Track] { queue.indices.contains(index + 1) ? Array(queue[(index + 1)...]) : [] }
+    var isBuffering: Bool { isStalled || isResolving || isAwaitingRadio }
     var progress: Double { duration > 0 ? min(1, currentTime / duration) : 0 }
 
     /// The list as the user saw it, so shuffle can be turned off again.
     @ObservationIgnored private var order: [Track] = []
     private static let shuffleKey = "shuffleEnabled"
+
+    private var isStalled = false
+    /// Looking up where a radio song streams from.
+    private var isResolving = false
+    /// Radio's queue ran out; the next song plays as soon as it's found.
+    private(set) var isAwaitingRadio = false
+
+    /// The queue to go back to when radio ends, and the track it was at.
+    @ObservationIgnored private var saved: (order: [Track], anchor: Track?) = ([], nil)
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var itemObservation: NSKeyValueObservation?
+    /// Radio songs in a row that wouldn't play, and the one that was given a second try.
+    @ObservationIgnored private var failures = 0
+    @ObservationIgnored private var retriedID: String?
+
+    // Hooks for `Radio`, which keeps the queue filled.
+    @ObservationIgnored var onTrackChange: () -> Void = {}
+    @ObservationIgnored var onQueueExhausted: () -> Void = {}
+    @ObservationIgnored var onRadioInterrupted: () -> Void = {}
 
     @ObservationIgnored private let player = AVPlayer()
     @ObservationIgnored private var timeObserver: Any?
@@ -51,7 +71,10 @@ final class Player {
         observers.append(NotificationCenter.default.addObserver(
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.advance(by: 1, wrap: true) }
+            MainActor.assumeIsolated {
+                self?.failures = 0
+                self?.advance(by: 1, wrap: true)
+            }
         })
 
         observers.append(NotificationCenter.default.addObserver(
@@ -65,7 +88,7 @@ final class Player {
 
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             let waiting = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            Task { @MainActor in self?.isBuffering = waiting }
+            Task { @MainActor in self?.isStalled = waiting }
         }
 
         setupRemoteCommands()
@@ -75,14 +98,12 @@ final class Player {
 
     func play(_ track: Track, in list: [Track]) {
         guard isPlayable(track) else { return }
-        order = list.filter(isPlayable)
-        if isShuffled {
-            queue = [track] + order.filter { $0.id != track.id }.shuffled()
-            index = 0
-        } else {
-            queue = order
-            index = order.firstIndex(of: track) ?? 0
+        if isRadio {
+            isRadio = false
+            onRadioInterrupted()
         }
+        order = list.filter(isPlayable)
+        buildQueue(around: track)
         load()
     }
 
@@ -95,10 +116,15 @@ final class Player {
 
     /// Shuffle is a mode: turning it on reshuffles what's left around the current track,
     /// turning it off returns to the list's original order without interrupting playback.
+    /// Radio's queue keeps its own order, so there it only takes effect once radio ends.
     func toggleShuffle() {
         isShuffled.toggle()
         UserDefaults.standard.set(isShuffled, forKey: Self.shuffleKey)
-        guard let track = current else { return }
+        guard let track = current, !isRadio else { return }
+        buildQueue(around: track)
+    }
+
+    private func buildQueue(around track: Track) {
         if isShuffled {
             queue = [track] + order.filter { $0.id != track.id }.shuffled()
             index = 0
@@ -114,6 +140,8 @@ final class Player {
 
     func resume() {
         guard current != nil else { return }
+        // A radio song that couldn't be loaded: try it again.
+        if player.currentItem == nil, !isResolving, !isAwaitingRadio { return load() }
         try? AVAudioSession.sharedInstance().setActive(true)
         player.play()
         isPlaying = true
@@ -126,7 +154,10 @@ final class Player {
         updateNowPlayingInfo()
     }
 
-    func next() { advance(by: 1, wrap: true) }
+    func next() {
+        failures = 0
+        advance(by: 1, wrap: true)
+    }
 
     func previous() {
         if currentTime > 3 { seek(to: 0) } else { advance(by: -1, wrap: true) }
@@ -150,37 +181,112 @@ final class Player {
         }
     }
 
+    // MARK: Radio
+
+    /// Turns the queue over to radio, starting from `seed`. If the seed is already current it carries on
+    /// uninterrupted. `list` is where to go afterwards if nothing was playing before.
+    func startRadio(from seed: Track, in list: [Track]) {
+        if !isRadio {
+            saved = queue.isEmpty ? (list.filter(isPlayable), seed) : (order, current)
+        }
+        isRadio = true
+        isAwaitingRadio = false
+        let isCurrent = current?.id == seed.id
+        queue = [seed]
+        index = 0
+        if !isCurrent { load() } else if !isPlaying { resume() }
+    }
+
+    func appendRadio(_ tracks: [Track]) {
+        guard isRadio, !tracks.isEmpty else { return }
+        queue += tracks
+        if isAwaitingRadio { continueAfterWaiting() } else { prepareNext() }
+    }
+
+    /// Goes back to the queue from before radio, letting the current song finish.
+    func endRadio() {
+        guard isRadio else { return }
+        isRadio = false
+        defer { saved = ([], nil) }
+        guard let track = current else { return }
+        order = saved.order
+        if !order.contains(where: { $0.id == track.id }) {
+            // One of radio's picks: follow it with what came after the track radio interrupted.
+            let next = saved.anchor.flatMap { a in order.firstIndex { $0.id == a.id } }.map { $0 + 1 } ?? 0
+            order = [track] + order[next...] + order[..<next]
+        }
+        buildQueue(around: track)
+        if isAwaitingRadio { continueAfterWaiting() } else { prepareNext() }
+    }
+
+    private func continueAfterWaiting() {
+        let wasPlaying = isPlaying
+        isAwaitingRadio = false
+        advance(by: 1, wrap: !isRadio)
+        if !wasPlaying { pause() }
+    }
+
     // MARK: Internals
 
     private func advance(by delta: Int, wrap: Bool) {
         guard !queue.isEmpty else { return }
+        // Radio goes on rather than round: nothing comes before its first song, and more will follow its last.
+        let wrap = wrap && !isRadio
         // Skip tracks that can't play right now (offline and not downloaded).
         var i = index
         for _ in 0..<queue.count {
             i += delta
             if wrap { i = (i + queue.count) % queue.count }
-            guard queue.indices.contains(i) else { return }
+            guard queue.indices.contains(i) else { break }
             if isPlayable(queue[i]) {
                 index = i
                 load()
                 return
             }
         }
-        pause()
+        if isRadio, delta < 0 {
+            seek(to: 0)
+        } else if isRadio {
+            guard !isAwaitingRadio else { return }
+            loadTask?.cancel()
+            isResolving = false
+            player.pause()
+            isAwaitingRadio = true
+            onQueueExhausted()
+        } else {
+            pause()
+        }
     }
 
-    private func load() {
+    private func load(at start: TimeInterval = 0) {
         guard let track = current else { return }
+        loadTask?.cancel()
+        isResolving = false
+        isAwaitingRadio = false
         try? AVAudioSession.sharedInstance().setActive(true)
-        let item = AVPlayerItem(url: downloads.localURL(for: track) ?? track.audioURL)
-        player.replaceCurrentItem(with: item)
-        currentTime = 0
+        currentTime = start
         duration = track.seconds
-        player.play()
         isPlaying = true
+        if let remote = track.remote {
+            loadRemote(track, remote, at: start)
+        } else {
+            begin(AVPlayerItem(url: downloads.localURL(for: track) ?? track.audioURL), for: track)
+        }
         updateNowPlayingInfo()
         loadArtwork(for: track)
+        onTrackChange()
+    }
 
+    private func begin(_ item: AVPlayerItem, for track: Track, at start: TimeInterval = 0) {
+        itemObservation = item.observe(\.status) { [weak self] item, _ in
+            Task { @MainActor in self?.statusChanged(item, track) }
+        }
+        player.replaceCurrentItem(with: item)
+        if start > 0 { player.seek(to: CMTime(seconds: start, preferredTimescale: 600)) }
+        if isPlaying { player.play() }
+
+        // An end time is only set where the file's own duration is wrong.
+        guard !item.forwardPlaybackEndTime.isNumeric else { return }
         // The PocketBase "duration" is a hint; prefer the real one once known.
         Task { [weak self] in
             if let d = try? await item.asset.load(.duration), d.seconds.isFinite, d.seconds > 0 {
@@ -189,6 +295,63 @@ final class Player {
                 self.updateNowPlayingInfo()
             }
         }
+    }
+
+    private func loadRemote(_ track: Track, _ remote: Track.Remote, at start: TimeInterval) {
+        player.replaceCurrentItem(with: nil)
+        isResolving = true
+        // Between songs nothing is playing, so without this iOS could suspend the app when it's in the background.
+        let background = UIApplication.shared.beginBackgroundTask()
+        loadTask = Task { [weak self] in
+            defer { UIApplication.shared.endBackgroundTask(background) }
+            let stream = try? await YouTubeMusic.shared.stream(for: remote.videoID)
+            guard let self, !Task.isCancelled else { return }
+            self.isResolving = false
+            guard let stream else { return self.skipFailed() }
+            let item = AVPlayerItem(url: stream.url)
+            if stream.isProgressive, track.seconds > 0 {
+                item.forwardPlaybackEndTime = CMTime(seconds: track.seconds, preferredTimescale: 600)
+            }
+            self.begin(item, for: track, at: start)
+        }
+    }
+
+    private func statusChanged(_ item: AVPlayerItem, _ track: Track) {
+        guard item === player.currentItem else { return }
+        if item.status == .readyToPlay {
+            prepareNext()
+        } else if item.status == .failed, let remote = track.remote {
+            // The address may have expired or belong to another network: get a new one and pick up where it stopped.
+            let position = currentTime
+            Task {
+                await YouTubeMusic.shared.forgetStream(for: remote.videoID)
+                guard item === player.currentItem else { return }
+                guard retriedID != track.id else { return skipFailed() }
+                retriedID = track.id
+                let wasPlaying = isPlaying
+                load(at: position)
+                if !wasPlaying { pause() }
+            }
+        }
+    }
+
+    /// Moves past a radio song that won't play, but gives up if several in a row fail.
+    private func skipFailed() {
+        retriedID = nil
+        failures += 1
+        if failures < 4 {
+            advance(by: 1, wrap: true)
+        } else {
+            failures = 0
+            player.replaceCurrentItem(with: nil)
+            pause()
+        }
+    }
+
+    /// Looks up the next radio song's stream early, so it starts right away, even in the background.
+    private func prepareNext() {
+        guard let remote = upNext.first?.remote else { return }
+        Task { _ = try? await YouTubeMusic.shared.stream(for: remote.videoID) }
     }
 
     // MARK: Lock screen / Control Center

@@ -44,6 +44,8 @@ final class ImageCache {
         if let task = inFlight[url] { return await task.value }
 
         let session = self.session
+        // Radio covers stay in memory only: nothing would ever clear them from disk.
+        let keep = url.host() == PocketBase.base.host()
         let exact = diskURL(for: url, thumb: Self.thumb(of: url))
         let fallbacks = Self.sizes.filter { $0 != Self.thumb(of: url) }.map { diskURL(for: url, thumb: $0) }
             + [diskURL(for: url, thumb: nil)]
@@ -58,7 +60,7 @@ final class ImageCache {
                 if let (data, response) = try? await session.data(from: url),
                    let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                    let image = UIImage(data: data) {
-                    try? data.write(to: exact, options: .atomic)
+                    if keep { try? data.write(to: exact, options: .atomic) }
                     return image.preparingForDisplay() ?? image
                 }
                 // 3. Offline: any other size of the same cover beats a placeholder.

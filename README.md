@@ -23,6 +23,11 @@ finished files are handed back to the app when iOS wakes it.
   turning it on reshuffles the remaining queue around the current
   track, turning it off restores the original order without
   interrupting playback. The shuffle state persists across launches.
+- **Radio** — an endless station built around any track: long-press it
+  and choose Start Radio, or use the radio button in the now-playing
+  view. Recommendations come from YouTube Music; songs you already
+  have play from the library, the rest are streamed. The queue refills
+  as it runs low, and stopping radio returns to the queue you had.
 - **Now playing** — full-screen view with a mini-player and a zoom
   transition between them, ambient background sampled from the cover
   art, an AirPlay route picker, a system volume bar, and a native
@@ -111,6 +116,9 @@ Music/
 │   ├── PocketBase.swift    Minimal PocketBase API client
 │   ├── Library.swift       Library sync + on-disk snapshot
 │   ├── Player.swift        AVPlayer, queue/shuffle, remote commands
+│   ├── Radio.swift         Radio stations: picks songs, keeps the queue filled
+│   ├── YouTubeMusic.swift  Recommendations and audio streams for Radio
+│   ├── SongMatcher.swift   Recognizes the same song under different credits
 │   ├── Downloads.swift     Background-session downloads, connectivity
 │   ├── Lyrics.swift        LRC parsing + LRCLIB client, disk cache
 │   └── ImageCache.swift    Artwork memory/disk cache
@@ -118,13 +126,14 @@ Music/
     ├── LibraryView.swift   Header, search, category pages
     ├── NowPlayingView.swift Full-screen player, lyrics, queue
     ├── MiniPlayer.swift    Bottom mini player
+    ├── RadioViews.swift    Radio icon, menu item, error alert
     ├── DownloadViews.swift Download badges, menu items, storage sheet
     └── Components.swift    Artwork, scrubber, glass buttons
 design/                     App-icon artwork sources (incl. make_vinyl_icon.py)
 project.yml                 XcodeGen spec — source of truth for the project
 ```
 
-State is held in `@Observable` services (`Library`, `Player`,
+State is held in `@Observable` services (`Library`, `Player`, `Radio`,
 `LyricsService`, `Downloads`, `Connectivity`) injected through the
 SwiftUI environment from `MusicApp`. The app uses Swift 6 concurrency
 with `MainActor` as the default isolation.
@@ -137,5 +146,10 @@ with `MainActor` as the default isolation.
   PocketBase; whether a library is reachable there depends on that
   server. Point `PocketBase.base` at your own instance to make the
   app fully yours.
+- **Radio uses unofficial YouTube endpoints.** No account or key, but
+  they can change without notice, and YouTube sometimes answers with a
+  bot check; the app waits a few seconds and tries again. Starting
+  radio sends the track's title and artist to YouTube Music. Radio
+  songs can't be downloaded.
 - **Lyrics from LRCLIB.** `https://lrclib.net` — free, no API key.
   Requests identify as `Music/1.0 (iOS)`.

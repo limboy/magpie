@@ -3,6 +3,7 @@ import SwiftUI
 struct MiniPlayer: View {
     var open: () -> Void
     @Environment(Player.self) private var player
+    @Environment(Radio.self) private var radio
 
     var body: some View {
         if let track = player.current {
@@ -14,9 +15,12 @@ struct MiniPlayer: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(track.title)
                                 .font(.system(size: 15, weight: .semibold))
-                            Text(track.artist)
-                                .font(.system(size: 13))
-                                .foregroundStyle(Color(white: 0.64))
+                            HStack(spacing: 5) {
+                                if radio.isActive { RadioIcon(size: 11) }
+                                Text(track.artist)
+                            }
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color(white: 0.64))
                         }
                         .lineLimit(1)
                         .id(track.id)

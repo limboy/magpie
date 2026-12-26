@@ -4,6 +4,8 @@ import SwiftUI
 
 struct NowPlayingView: View {
     @Environment(Player.self) private var player
+    @Environment(Radio.self) private var radio
+    @Environment(Connectivity.self) private var connectivity
     @Environment(LyricsService.self) private var lyrics
     @Environment(\.dismiss) private var dismiss
     @State private var showLyrics = false
@@ -53,6 +55,7 @@ struct NowPlayingView: View {
                     .presentationDetents([.medium, .large])
                     .presentationBackground(.ultraThinMaterial)
             }
+            .radioAlert(enabled: !showQueue)
         } else {
             Color.black.onAppear { dismiss() }
         }
@@ -65,13 +68,15 @@ struct NowPlayingView: View {
             GlassIconButton(systemName: "chevron.down", label: "Close Now Playing") { dismiss() }
             Spacer()
             VStack(spacing: 1) {
-                Text("PLAYING FROM")
+                Text(radio.isActive ? "RADIO FROM" : "PLAYING FROM")
                     .font(.system(size: 11, weight: .semibold))
                     .kerning(1.2)
                     .foregroundStyle(.white.opacity(0.7))
-                Text(track.type.title)
+                Text(radio.seed?.title ?? (track.remote == nil ? track.type.title : "YouTube Music"))
                     .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
             }
+            .animation(.easeInOut(duration: 0.25), value: radio.isActive)
             Spacer()
             Color.clear.frame(width: 44, height: 44)
         }
@@ -94,7 +99,10 @@ struct NowPlayingView: View {
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
-        .contextMenu { DownloadMenuItems(track: track) }
+        .contextMenu {
+            StartRadioButton(track: track)
+            DownloadMenuItems(track: track)
+        }
         .animation(.spring(duration: 0.45), value: track.id)
     }
 
@@ -183,6 +191,23 @@ struct NowPlayingView: View {
                 .accessibilityAddTraits(showLyrics ? .isSelected : [])
                 Spacer()
                 AirPlayButton().frame(width: 44, height: 44)
+                Spacer()
+                Button {
+                    withAnimation(.spring(duration: 0.35)) { radio.toggle() }
+                } label: {
+                    RadioIcon(size: 19)
+                        .fontWeight(.semibold)
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(radio.isActive ? Color.black : .white.opacity(0.85))
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(radio.isActive ? 0.92 : 0)))
+                }
+                .buttonStyle(.plain)
+                .disabled(!radio.isActive && !connectivity.isOnline)
+                .opacity(!radio.isActive && !connectivity.isOnline ? 0.35 : 1)
+                .sensoryFeedback(.selection, trigger: radio.isActive)
+                .accessibilityLabel("Radio")
+                .accessibilityHint(radio.isActive ? "Goes back to your queue" : "Plays songs similar to this one")
+                .accessibilityAddTraits(radio.isActive ? .isSelected : [])
                 Spacer()
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
@@ -331,6 +356,7 @@ private struct NoLyricsView: View {
 
 private struct QueueSheet: View {
     @Environment(Player.self) private var player
+    @Environment(Radio.self) private var radio
 
     var body: some View {
         NavigationStack {
@@ -338,13 +364,28 @@ private struct QueueSheet: View {
                 if let current = player.current {
                     Section("Now Playing") { QueueRow(track: current) }
                 }
-                Section("Up Next") {
+                Section(radio.isActive ? "Radio" : "Up Next") {
                     ForEach(player.upNext) { t in
                         Button { player.playFromQueue(t) } label: { QueueRow(track: t) }
                             .buttonStyle(.plain)
                     }
+                    if radio.isLoading {
+                        HStack(spacing: 12) {
+                            ProgressView().frame(width: 40, height: 40)
+                            Text("Finding similar songs…").font(.system(size: 15)).foregroundStyle(.secondary)
+                        }
+                        .listRowBackground(Color.clear)
+                    }
                 }
             }
+            .toolbar {
+                if radio.isActive {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Stop Radio") { withAnimation { radio.stop() } }
+                    }
+                }
+            }
+            .radioAlert()
             .scrollContentBackground(.hidden)
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)

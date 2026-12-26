@@ -254,13 +254,13 @@ private struct CategoryPage: View {
                 } else if kind == .song {
                     LazyVStack(spacing: 0) {
                         ForEach(tracks) { t in
-                            SongRow(track: t, accent: kind.accent) { player.play(t, in: tracks) }
+                            SongRow(track: t, list: tracks, accent: kind.accent) { player.play(t, in: tracks) }
                         }
                     }
                 } else {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 22) {
                         ForEach(tracks) { t in
-                            CoverCell(track: t, accent: kind.accent) { player.play(t, in: tracks) }
+                            CoverCell(track: t, list: tracks, accent: kind.accent) { player.play(t, in: tracks) }
                         }
                     }
                 }
@@ -335,6 +335,7 @@ private struct CategoryPage: View {
 
 private struct SongRow: View {
     let track: Track
+    let list: [Track]
     let accent: Color
     let action: () -> Void
     @Environment(Player.self) private var player
@@ -378,13 +379,17 @@ private struct SongRow: View {
         .buttonStyle(.plain)
         .opacity(player.isPlayable(track) ? 1 : 0.35)
         .disabled(!player.isPlayable(track))
-        .contextMenu { DownloadMenuItems(track: track) }
+        .contextMenu {
+            StartRadioButton(track: track, list: list)
+            DownloadMenuItems(track: track)
+        }
         .animation(.easeInOut(duration: 0.25), value: isCurrent)
     }
 }
 
 private struct CoverCell: View {
     let track: Track
+    let list: [Track]
     let accent: Color
     let action: () -> Void
     @Environment(Player.self) private var player
@@ -423,7 +428,10 @@ private struct CoverCell: View {
         .buttonStyle(.plain)
         .opacity(player.isPlayable(track) ? 1 : 0.35)
         .disabled(!player.isPlayable(track))
-        .contextMenu { DownloadMenuItems(track: track) }
+        .contextMenu {
+            StartRadioButton(track: track, list: list)
+            DownloadMenuItems(track: track)
+        }
         .animation(.spring(duration: 0.35), value: isCurrent)
     }
 }

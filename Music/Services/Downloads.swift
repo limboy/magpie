@@ -99,7 +99,7 @@ final class Downloads {
     // MARK: Actions
 
     func download(_ list: [Track]) {
-        for t in list where files[t.id] == nil && tasks[t.id] == nil {
+        for t in list where t.remote == nil && files[t.id] == nil && tasks[t.id] == nil {
             let ext = (t.song as NSString).pathExtension
             let task = session.downloadTask(with: t.audioURL)
             task.taskDescription = "\(t.id).\(ext.isEmpty ? "mp3" : ext)"

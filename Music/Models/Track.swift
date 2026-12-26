@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum TrackKind: String, Codable, CaseIterable, Identifiable, Sendable {
+nonisolated enum TrackKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case song, jazz, piano
 
     var id: String { rawValue }
@@ -22,8 +22,8 @@ enum TrackKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// One record from the PocketBase `music` collection.
-struct Track: Codable, Identifiable, Hashable, Sendable {
+/// One record from the PocketBase `music` collection, or a song from Radio.
+nonisolated struct Track: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let singer: String
@@ -34,6 +34,13 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     let song: String       // audio file name
     let created: String
     let meta: Meta?
+    /// Set for songs Radio brings in from YouTube Music, which aren't in the library.
+    let remote: Remote?
+
+    struct Remote: Codable, Hashable, Sendable {
+        let videoID: String
+        let artwork: URL?
+    }
 
     struct Meta: Codable, Hashable, Sendable {
         let lrc: String?
@@ -56,6 +63,7 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
     var audioURL: URL { PocketBase.fileURL(recordID: id, file: song) }
 
     func coverURL(thumb: Int? = 400) -> URL? {
+        if let remote { return remote.artworkURL(size: thumb ?? 544) }
         guard !cover.isEmpty else { return nil }
         return PocketBase.fileURL(recordID: id, file: cover, thumb: thumb)
     }
@@ -80,10 +88,36 @@ struct Track: Codable, Identifiable, Hashable, Sendable {
         song = (try? c.decode(String.self, forKey: .song)) ?? ""
         created = (try? c.decode(String.self, forKey: .created)) ?? ""
         meta = try? c.decode(Meta.self, forKey: .meta)
+        remote = try? c.decode(Remote.self, forKey: .remote)
+    }
+
+    /// A song from Radio. It takes the kind of the track the station started from, which decides
+    /// its accent color and whether to look for lyrics.
+    init(_ song: YouTubeSong, kind: TrackKind) {
+        id = "yt-\(song.videoID)"
+        name = song.title
+        singer = song.artist
+        album = song.album
+        type = kind
+        duration = song.duration.clock
+        cover = ""
+        self.song = ""
+        created = ""
+        meta = nil
+        remote = Remote(videoID: song.videoID, artwork: song.artwork)
     }
 }
 
-extension TimeInterval {
+nonisolated extension Track.Remote {
+    /// Google's image server takes the size at the end of the address: …=w544-h544-l90-rj
+    func artworkURL(size: Int) -> URL? {
+        guard let artwork else { return nil }
+        let sized = artwork.absoluteString.replacing(/=w\d+-h\d+/, with: "=w\(size)-h\(size)")
+        return URL(string: sized)
+    }
+}
+
+nonisolated extension TimeInterval {
     /// 3:07
     var clock: String {
         let v = Int(max(0, self.rounded(.down)))
