@@ -44,21 +44,65 @@ struct DownloadBadge: View {
     }
 }
 
-/// Download items of a track's context menu. Songs from Radio aren't in the library, so they have none.
+/// Download items of a track's context menu. Downloading a song from Radio also adds it to the library.
 struct DownloadMenuItems: View {
     let track: Track
+    @Environment(Library.self) private var library
     @Environment(Downloads.self) private var downloads
 
     var body: some View {
         switch downloads.state(for: track) {
-        case _ where track.remote != nil:
-            EmptyView()
         case .none, .failed:
-            Button("Download", systemImage: "arrow.down.circle") { downloads.download([track]) }
+            Button("Download", systemImage: "arrow.down.circle") {
+                library.save(track)
+                downloads.download([track])
+            }
         case .queued, .downloading:
             Button("Cancel Download", systemImage: "xmark.circle") { downloads.cancel(track) }
         case .done:
             Button("Remove Download", systemImage: "trash", role: .destructive) { downloads.remove([track]) }
+        }
+        if library.isSaved(track) {
+            Button("Remove from Library", systemImage: "minus.circle", role: .destructive) {
+                downloads.remove([track])
+                library.removeSaved(track)
+                ImageCache.shared.removeFromDisk(track.artworkURLs)
+            }
+        }
+    }
+}
+
+/// Now Playing's button to keep a song from Radio. Once it's downloading, it opens the menu instead.
+struct SaveSongButton: View {
+    let track: Track
+    @Environment(Library.self) private var library
+    @Environment(Downloads.self) private var downloads
+
+    var body: some View {
+        let state = downloads.state(for: track)
+        if state == .none || state == .failed {
+            GlassIconButton(systemName: state == .failed ? "arrow.clockwise" : "arrow.down",
+                            label: state == .failed ? "Download failed. Try again" : "Download") {
+                library.save(track)
+                downloads.download([track])
+            }
+        } else {
+            Menu {
+                DownloadMenuItems(track: track)
+            } label: {
+                Group {
+                    if state == .done {
+                        Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
+                    } else {
+                        DownloadBadge(track: track, size: 18)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel(state == .done ? "Downloaded" : "Downloading")
         }
     }
 }
@@ -105,7 +149,7 @@ struct DownloadsSheet: View {
                             confirmRemoveAll = true
                         }
                     } footer: {
-                        Text("Downloaded tracks play without a connection. Tracks removed from PocketBase are deleted from this iPhone on the next sync.")
+                        Text("Downloaded tracks play without a connection. Tracks removed from PocketBase are deleted from this iPhone on the next sync. Songs saved from Radio stay until you remove them.")
                     }
                 }
             }

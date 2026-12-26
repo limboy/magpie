@@ -130,7 +130,7 @@ final class Player {
             index = 0
         } else {
             queue = order
-            index = order.firstIndex(of: track) ?? 0
+            index = order.firstIndex { $0.id == track.id } ?? 0
         }
     }
 
@@ -164,7 +164,7 @@ final class Player {
     }
 
     func playFromQueue(_ track: Track) {
-        guard let i = queue.firstIndex(of: track) else { return }
+        guard let i = queue.firstIndex(where: { $0.id == track.id }) else { return }
         index = i
         load()
     }
@@ -267,17 +267,25 @@ final class Player {
         currentTime = start
         duration = track.seconds
         isPlaying = true
-        if let remote = track.remote {
+        if let file = downloads.localURL(for: track) {
+            begin(AVPlayerItem(url: file), for: track, needsEndTime: track.remote != nil)
+        } else if let remote = track.remote {
             loadRemote(track, remote, at: start)
         } else {
-            begin(AVPlayerItem(url: downloads.localURL(for: track) ?? track.audioURL), for: track)
+            begin(AVPlayerItem(url: track.audioURL), for: track)
         }
         updateNowPlayingInfo()
         loadArtwork(for: track)
         onTrackChange()
     }
 
-    private func begin(_ item: AVPlayerItem, for track: Track, at start: TimeInterval = 0) {
+    /// `needsEndTime` is for YouTube's m4a files, which claim to be twice as long as they are.
+    private func begin(_ item: AVPlayerItem, for track: Track, at start: TimeInterval = 0, needsEndTime: Bool = false) {
+        let needsEndTime = needsEndTime && track.seconds > 0
+        if needsEndTime {
+            // The track's length is rounded; leave room so the last note isn't cut.
+            item.forwardPlaybackEndTime = CMTime(seconds: track.seconds + 0.5, preferredTimescale: 600)
+        }
         itemObservation = item.observe(\.status) { [weak self] item, _ in
             Task { @MainActor in self?.statusChanged(item, track) }
         }
@@ -285,8 +293,7 @@ final class Player {
         if start > 0 { player.seek(to: CMTime(seconds: start, preferredTimescale: 600)) }
         if isPlaying { player.play() }
 
-        // An end time is only set where the file's own duration is wrong.
-        guard !item.forwardPlaybackEndTime.isNumeric else { return }
+        guard !needsEndTime else { return }
         // The PocketBase "duration" is a hint; prefer the real one once known.
         Task { [weak self] in
             if let d = try? await item.asset.load(.duration), d.seconds.isFinite, d.seconds > 0 {
@@ -301,18 +308,14 @@ final class Player {
         player.replaceCurrentItem(with: nil)
         isResolving = true
         // Between songs nothing is playing, so without this iOS could suspend the app when it's in the background.
-        let background = UIApplication.shared.beginBackgroundTask()
+        let background = BackgroundTime()
         loadTask = Task { [weak self] in
-            defer { UIApplication.shared.endBackgroundTask(background) }
+            defer { background.end() }
             let stream = try? await YouTubeMusic.shared.stream(for: remote.videoID)
             guard let self, !Task.isCancelled else { return }
             self.isResolving = false
             guard let stream else { return self.skipFailed() }
-            let item = AVPlayerItem(url: stream.url)
-            if stream.isProgressive, track.seconds > 0 {
-                item.forwardPlaybackEndTime = CMTime(seconds: track.seconds, preferredTimescale: 600)
-            }
-            self.begin(item, for: track, at: start)
+            self.begin(AVPlayerItem(url: stream.url), for: track, at: start, needsEndTime: stream.isProgressive)
         }
     }
 
@@ -350,7 +353,7 @@ final class Player {
 
     /// Looks up the next radio song's stream early, so it starts right away, even in the background.
     private func prepareNext() {
-        guard let remote = upNext.first?.remote else { return }
+        guard let next = upNext.first, let remote = next.remote, !downloads.isDownloaded(next) else { return }
         Task { _ = try? await YouTubeMusic.shared.stream(for: remote.videoID) }
     }
 

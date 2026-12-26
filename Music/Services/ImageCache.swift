@@ -38,14 +38,18 @@ final class ImageCache {
         return memory.object(forKey: url as NSURL)
     }
 
-    func image(for url: URL?) async -> UIImage? {
+    /// `keep` stores the image on disk even if it isn't one of the library's own covers.
+    func image(for url: URL?, keep: Bool = false) async -> UIImage? {
         guard let url else { return nil }
-        if let hit = memory.object(forKey: url as NSURL) { return hit }
-        if let task = inFlight[url] { return await task.value }
+        let mustStore = keep && !hasOnDisk(url)
+        if !mustStore {
+            if let hit = memory.object(forKey: url as NSURL) { return hit }
+            if let task = inFlight[url] { return await task.value }
+        }
 
         let session = self.session
-        // Radio covers stay in memory only: nothing would ever clear them from disk.
-        let keep = url.host() == PocketBase.base.host()
+        // Covers of radio songs stay in memory unless the song is saved: nothing else would clear them from disk.
+        let keep = keep || url.host() == PocketBase.base.host()
         let exact = diskURL(for: url, thumb: Self.thumb(of: url))
         let fallbacks = Self.sizes.filter { $0 != Self.thumb(of: url) }.map { diskURL(for: url, thumb: $0) }
             + [diskURL(for: url, thumb: nil)]
@@ -81,7 +85,14 @@ final class ImageCache {
 
     /// Fetch every size of a cover so it's available offline.
     func prefetch(_ urls: [URL?]) async {
-        for url in urls { _ = await image(for: url) }
+        for url in urls { _ = await image(for: url, keep: true) }
+    }
+
+    /// Delete covers that no longer belong to anything in the library.
+    func removeFromDisk(_ urls: [URL?]) {
+        for case let url? in urls {
+            try? FileManager.default.removeItem(at: diskURL(for: url, thumb: Self.thumb(of: url)))
+        }
     }
 
     func hasOnDisk(_ url: URL?) -> Bool {

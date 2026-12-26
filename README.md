@@ -28,6 +28,8 @@ finished files are handed back to the app when iOS wakes it.
   view. Recommendations come from YouTube Music; songs you already
   have play from the library, the rest are streamed. The queue refills
   as it runs low, and stopping radio returns to the queue you had.
+  Downloading a radio song adds it to the library on this phone, next
+  to the ones from PocketBase.
 - **Now playing** — full-screen view with a mini-player and a zoom
   transition between them, ambient background sampled from the cover
   art, an AirPlay route picker, a system volume bar, and a native
@@ -114,7 +116,7 @@ Music/
 │   └── Track.swift         Track record, categories, tolerant decoding
 ├── Services/
 │   ├── PocketBase.swift    Minimal PocketBase API client
-│   ├── Library.swift       Library sync + on-disk snapshot
+│   ├── Library.swift       Library sync + on-disk snapshot, songs saved from Radio
 │   ├── Player.swift        AVPlayer, queue/shuffle, remote commands
 │   ├── Radio.swift         Radio stations: picks songs, keeps the queue filled
 │   ├── YouTubeMusic.swift  Recommendations and audio streams for Radio
@@ -149,7 +151,9 @@ with `MainActor` as the default isolation.
 - **Radio uses unofficial YouTube endpoints.** No account or key, but
   they can change without notice, and YouTube sometimes answers with a
   bot check; the app waits a few seconds and tries again. Starting
-  radio sends the track's title and artist to YouTube Music. Radio
-  songs can't be downloaded.
+  radio sends the track's title and artist to YouTube Music.
+- **Songs saved from Radio are local.** They're listed in
+  `saved.json`, in the category of the track the station started from,
+  and are never sent to PocketBase. Syncing leaves them alone.
 - **Lyrics from LRCLIB.** `https://lrclib.net` — free, no API key.
   Requests identify as `Music/1.0 (iOS)`.

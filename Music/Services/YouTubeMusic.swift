@@ -23,15 +23,34 @@ actor YouTubeMusic {
         /// A plain m4a rather than HLS. AVPlayer reports twice the real length for these.
         let isProgressive: Bool
         let expires: Date
+        /// The same audio as a file, for downloading.
+        let file: File?
+    }
+
+    nonisolated struct File: Sendable {
+        let url: URL
+        let size: Int64
+
+        /// YouTube slows downloads to a crawl unless they ask for a range of at most about 10 MB,
+        /// so a long song comes in several parts.
+        var parts: [URL] {
+            let length: Int64 = 8 << 20
+            return stride(from: 0, to: size, by: Int(length)).compactMap { start in
+                URL(string: url.absoluteString + "&range=\(start)-\(min(start + length, size) - 1)")
+            }
+        }
     }
 
     nonisolated enum Failure: LocalizedError {
         case badResponse
+        /// YouTube wants proof of a human. It passes by itself, usually within seconds.
+        case botCheck
         case unavailable(String)
 
         var errorDescription: String? {
             switch self {
             case .badResponse: "YouTube Music didn’t respond as expected."
+            case .botCheck: "YouTube is turning requests away right now. Try again in a moment."
             case .unavailable(let reason): reason
             }
         }
@@ -136,7 +155,8 @@ actor YouTubeMusic {
             }
             reason = status?["reason"] as? String ?? reason
             // YouTube's bot check comes in short bursts, so wait it out, then try as someone new.
-            guard status?["status"] as? String == "LOGIN_REQUIRED", attempt < 3 else { break }
+            guard status?["status"] as? String == "LOGIN_REQUIRED", reason.contains("bot") else { break }
+            guard attempt < 3 else { throw Failure.botCheck }
             try await Task.sleep(for: .seconds(attempt + 1))
             if attempt == 1 { visitor = nil }
         }
@@ -148,19 +168,21 @@ actor YouTubeMusic {
         let lifetime = (data["expiresInSeconds"] as? String).flatMap(Double.init) ?? 3600
         let expires = Date.now.addingTimeInterval(max(60, lifetime - 600))
 
+        // 128 kbps AAC, or the low-bitrate version.
+        let formats = data["adaptiveFormats"] as? [[String: Any]] ?? []
+        let format = [140, 139].lazy.compactMap { itag in formats.first { $0["itag"] as? Int == itag } }.first
+        let formatURL = (format?["url"] as? String).flatMap(URL.init(string:))
+        let size = (format?["contentLength"] as? String).flatMap(Int64.init) ?? 0
+        let file = formatURL.flatMap { size > 0 ? File(url: $0, size: size) : nil }
+
         // The audio-only rendition of the HLS manifest: right duration, quick seeking, no video.
         if let manifest = (data["hlsManifestUrl"] as? String).flatMap(URL.init(string:)),
            let (text, _) = try? await session.data(from: manifest),
            let url = Self.audioRendition(in: String(decoding: text, as: UTF8.self)) {
-            return Stream(url: url, isProgressive: false, expires: expires)
+            return Stream(url: url, isProgressive: false, expires: expires, file: file)
         }
-
-        let formats = data["adaptiveFormats"] as? [[String: Any]] ?? []
-        for itag in [140, 139] {
-            if let format = formats.first(where: { $0["itag"] as? Int == itag }),
-               let url = (format["url"] as? String).flatMap(URL.init(string:)) {
-                return Stream(url: url, isProgressive: true, expires: expires)
-            }
+        if let formatURL {
+            return Stream(url: formatURL, isProgressive: true, expires: expires, file: file)
         }
         throw Failure.unavailable("This song has no playable audio.")
     }

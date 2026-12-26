@@ -32,9 +32,9 @@ nonisolated struct Track: Codable, Identifiable, Hashable, Sendable {
     let duration: String   // "mm:ss"
     let cover: String      // file name
     let song: String       // audio file name
-    let created: String
+    var created: String    // or when a song from Radio was saved
     let meta: Meta?
-    /// Set for songs Radio brings in from YouTube Music, which aren't in the library.
+    /// Set for songs Radio brings in from YouTube Music, which aren't in PocketBase.
     let remote: Remote?
 
     struct Remote: Codable, Hashable, Sendable {

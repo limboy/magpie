@@ -4,6 +4,7 @@ import SwiftUI
 
 struct NowPlayingView: View {
     @Environment(Player.self) private var player
+    @Environment(Library.self) private var library
     @Environment(Radio.self) private var radio
     @Environment(Connectivity.self) private var connectivity
     @Environment(LyricsService.self) private var lyrics
@@ -72,13 +73,17 @@ struct NowPlayingView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .kerning(1.2)
                     .foregroundStyle(.white.opacity(0.7))
-                Text(radio.seed?.title ?? (track.remote == nil ? track.type.title : "YouTube Music"))
+                Text(radio.seed?.title ?? (track.remote == nil || library.isSaved(track) ? track.type.title : "YouTube Music"))
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
             }
             .animation(.easeInOut(duration: 0.25), value: radio.isActive)
             Spacer()
-            Color.clear.frame(width: 44, height: 44)
+            if track.remote != nil {
+                SaveSongButton(track: track)
+            } else {
+                Color.clear.frame(width: 44, height: 44)
+            }
         }
         .padding(.top, 8)
     }
@@ -400,12 +405,19 @@ private struct QueueRow: View {
             Artwork(url: track.coverURL(thumb: 100), cornerRadius: 6).frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title).font(.system(size: 15, weight: .medium))
-                Text(track.artist).font(.system(size: 13)).foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    DownloadBadge(track: track, size: 12)
+                    Text(track.artist)
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
             }
             .lineLimit(1)
             Spacer(minLength: 0)
             Text(track.seconds.clock).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
         }
+        .contentShape(Rectangle())
+        .contextMenu { DownloadMenuItems(track: track) }
         .listRowBackground(Color.clear)
     }
 }

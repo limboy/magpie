@@ -75,7 +75,7 @@ struct RootView: View {
             .task {
                 await library.sync()
                 // Only prune after a successful sync, so a network error never deletes downloads.
-                if library.syncState == .idle, !library.tracks.isEmpty {
+                if library.syncState == .idle, library.hasSyncedTracks {
                     downloads.prune(keeping: Set(library.tracks.map(\.id)))
                     // Backfill artwork for downloads made before covers were kept on disk.
                     let urls = library.tracks
