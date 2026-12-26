@@ -1,117 +1,53 @@
 import UIKit
 
-/// Artwork cache: decoded images in memory, original bytes on disk.
-///
-/// The disk copy lives in Application Support/Artwork (not Caches), so iOS won't purge it
-/// and covers keep showing offline. Files are named after the record, cover file and thumb
-/// size; a replaced cover gets a new PocketBase file name, so entries never go stale.
+/// Decoded covers, in the sizes they're shown at. Library covers come from `Covers` on disk;
+/// those of radio songs come from the network and are only kept in memory.
 final class ImageCache {
     static let shared = ImageCache()
 
-    private let memory = NSCache<NSURL, UIImage>()
-    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+    nonisolated private final class Key: NSObject {
+        let cover: Cover
+        init(_ cover: Cover) { self.cover = cover }
+        override var hash: Int { cover.hashValue }
+        override func isEqual(_ other: Any?) -> Bool { (other as? Key)?.cover == cover }
+    }
+
+    private let memory = NSCache<Key, UIImage>()
+    private var inFlight: [Cover: Task<UIImage?, Never>] = [:]
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.urlCache = nil   // we keep our own copy on disk
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 20
         return URLSession(configuration: config)
     }()
 
-    private let directory: URL = {
-        var dir = URL.applicationSupportDirectory.appending(path: "Artwork", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? dir.setResourceValues(values)
-        return dir
-    }()
-
-    /// Thumb sizes the app asks for, largest first. Used to fall back to another size offline.
-    private static let sizes = ["600x600", "400x400", "100x100"]
-
     init() {
-        memory.countLimit = 300
+        memory.totalCostLimit = 150 << 20   // bytes; grid covers are over 1 MB each
     }
 
-    func cached(_ url: URL?) -> UIImage? {
-        guard let url else { return nil }
-        return memory.object(forKey: url as NSURL)
+    func cached(_ cover: Cover?) -> UIImage? {
+        cover.flatMap { memory.object(forKey: Key($0)) }
     }
 
-    /// `keep` stores the image on disk even if it isn't one of the library's own covers.
-    func image(for url: URL?, keep: Bool = false) async -> UIImage? {
-        guard let url else { return nil }
-        let mustStore = keep && !hasOnDisk(url)
-        if !mustStore {
-            if let hit = memory.object(forKey: url as NSURL) { return hit }
-            if let task = inFlight[url] { return await task.value }
-        }
-
-        let session = self.session
-        // Covers of radio songs stay in memory unless the song is saved: nothing else would clear them from disk.
-        let keep = keep || url.host() == PocketBase.base.host()
-        let exact = diskURL(for: url, thumb: Self.thumb(of: url))
-        let fallbacks = Self.sizes.filter { $0 != Self.thumb(of: url) }.map { diskURL(for: url, thumb: $0) }
-            + [diskURL(for: url, thumb: nil)]
-
-        let task = Task<UIImage?, Never> {
-            await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                // 1. Exact size already on disk.
-                if let data = try? Data(contentsOf: exact), let image = UIImage(data: data) {
-                    return image.preparingForDisplay() ?? image
-                }
-                // 2. Network, then persist.
-                if let (data, response) = try? await session.data(from: url),
-                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                   let image = UIImage(data: data) {
-                    if keep { try? data.write(to: exact, options: .atomic) }
-                    return image.preparingForDisplay() ?? image
-                }
-                // 3. Offline: any other size of the same cover beats a placeholder.
-                for file in fallbacks {
-                    if let data = try? Data(contentsOf: file), let image = UIImage(data: data) {
-                        return image.preparingForDisplay() ?? image
-                    }
-                }
-                return nil
-            }.value
-        }
-        inFlight[url] = task
+    func image(for cover: Cover?) async -> UIImage? {
+        guard let cover else { return nil }
+        if let hit = cached(cover) { return hit }
+        if let task = inFlight[cover] { return await task.value }
+        let task = Task { [session] in await Self.load(cover, session) }
+        inFlight[cover] = task
         let image = await task.value
-        inFlight[url] = nil
-        if let image { memory.setObject(image, forKey: url as NSURL) }
+        inFlight[cover] = nil
+        if let image { memory.setObject(image, forKey: Key(cover), cost: Int(image.size.width * image.scale * image.size.height * image.scale) * 4) }
         return image
     }
 
-    /// Fetch every size of a cover so it's available offline.
-    func prefetch(_ urls: [URL?]) async {
-        for url in urls { _ = await image(for: url, keep: true) }
-    }
-
-    /// Delete covers that no longer belong to anything in the library.
-    func removeFromDisk(_ urls: [URL?]) {
-        for case let url? in urls {
-            try? FileManager.default.removeItem(at: diskURL(for: url, thumb: Self.thumb(of: url)))
+    @concurrent private static func load(_ cover: Cover, _ session: URLSession) async -> UIImage? {
+        if cover.source.isFileURL {
+            guard let source = CGImageSourceCreateWithURL(cover.source as CFURL, nil) else { return nil }
+            return Covers.thumbnail(source, pixels: cover.pixels).map(UIImage.init(cgImage:))
         }
-    }
-
-    func hasOnDisk(_ url: URL?) -> Bool {
-        guard let url else { return true }
-        return FileManager.default.fileExists(atPath: diskURL(for: url, thumb: Self.thumb(of: url)).path)
-    }
-
-    // MARK: Keys
-
-    private static func thumb(of url: URL) -> String? {
-        URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first { $0.name == "thumb" }?.value
-    }
-
-    /// …/api/files/<collection>/<recordID>/<file>?thumb=WxH  →  <recordID>_<file>_<WxH>
-    private func diskURL(for url: URL, thumb: String?) -> URL {
-        let parts = url.pathComponents.suffix(2).joined(separator: "_")
-        let name = [parts, thumb ?? "full"].joined(separator: "_")
-            .replacingOccurrences(of: "/", with: "_")
-        return directory.appending(path: name)
+        guard let (data, response) = try? await session.data(from: cover.url),
+              (response as? HTTPURLResponse)?.statusCode == 200, let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 }

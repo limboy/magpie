@@ -13,10 +13,15 @@ struct DownloadBadge: View {
                 EmptyView()
             case .queued:
                 Circle()
-                    .strokeBorder(Color(white: 0.64), style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
+                    .strokeBorder(Color.subdued, style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
                     .frame(width: size, height: size)
                     .accessibilityLabel("Waiting to download")
-            case .downloading(let p):
+            case .downloading(nil):
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: size, height: size)
+                    .accessibilityLabel("Downloading from iCloud")
+            case .downloading(let p?):
                 ZStack {
                     Circle().stroke(.white.opacity(0.18), lineWidth: 2)
                     Circle()
@@ -30,7 +35,7 @@ struct DownloadBadge: View {
             case .done:
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: size))
-                    .foregroundStyle(Color(white: 0.64))
+                    .foregroundStyle(Color.subdued)
                     .accessibilityLabel("Downloaded")
             case .failed:
                 Image(systemName: "exclamationmark.circle")
@@ -44,70 +49,56 @@ struct DownloadBadge: View {
     }
 }
 
-/// Download items of a track's context menu. Downloading a song from Radio also adds it to the library.
+/// Download items of a track's context menu. A song from Radio goes into the user's folder.
 struct DownloadMenuItems: View {
     let track: Track
-    @Environment(Library.self) private var library
     @Environment(Downloads.self) private var downloads
 
     var body: some View {
-        switch downloads.state(for: track) {
-        case .none, .failed:
-            Button("Download", systemImage: "arrow.down.circle") {
-                library.save(track)
-                downloads.download([track])
-            }
-        case .queued, .downloading:
-            Button("Cancel Download", systemImage: "xmark.circle") { downloads.cancel(track) }
-        case .done:
+        if downloads.canDownload(track) {
+            Button(track.isFile ? "Download" : "Save to Library", systemImage: "arrow.down.circle") { downloads.download([track]) }
+        } else if downloads.isInProgress(track) {
+            Button("Cancel Download", systemImage: "xmark.circle") { downloads.cancel([track]) }
+        } else if downloads.canRemove(track) {
             Button("Remove Download", systemImage: "trash", role: .destructive) { downloads.remove([track]) }
-        }
-        if library.isSaved(track) {
-            Button("Remove from Library", systemImage: "minus.circle", role: .destructive) {
-                downloads.remove([track])
-                library.removeSaved(track)
-                ImageCache.shared.removeFromDisk(track.artworkURLs)
-            }
         }
     }
 }
 
-/// Now Playing's button to keep a song from Radio. Once it's downloading, it opens the menu instead.
+/// Now Playing's button to keep a song from Radio.
 struct SaveSongButton: View {
     let track: Track
-    @Environment(Library.self) private var library
     @Environment(Downloads.self) private var downloads
 
     var body: some View {
         let state = downloads.state(for: track)
-        if state == .none || state == .failed {
-            GlassIconButton(systemName: state == .failed ? "arrow.clockwise" : "arrow.down",
-                            label: state == .failed ? "Download failed. Try again" : "Download") {
-                library.save(track)
-                downloads.download([track])
-            }
-        } else {
+        if downloads.isInProgress(track) {
             Menu {
                 DownloadMenuItems(track: track)
             } label: {
-                Group {
-                    if state == .done {
-                        Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
-                    } else {
-                        DownloadBadge(track: track, size: 18)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
+                DownloadBadge(track: track, size: 18)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
-            .accessibilityLabel(state == .done ? "Downloaded" : "Downloading")
+            .accessibilityLabel("Downloading")
+        } else if state == .done {
+            Image(systemName: "checkmark")
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .glassEffect(.regular, in: .circle)
+                .accessibilityLabel("In your library")
+        } else {
+            GlassIconButton(systemName: state == .failed ? "arrow.clockwise" : "arrow.down",
+                            label: state == .failed ? "Saving failed. Try again" : "Save to library") {
+                downloads.download([track])
+            }
         }
     }
 }
 
-/// Storage overview + per-category bulk download.
+/// What's on the phone, and bulk downloads per folder.
 struct DownloadsSheet: View {
     @Environment(Library.self) private var library
     @Environment(Downloads.self) private var downloads
@@ -115,26 +106,37 @@ struct DownloadsSheet: View {
     @State private var confirmRemoveAll = false
 
     var body: some View {
+        let onPhone = library.tracks.filter(downloads.isDownloaded)
+        let removable = onPhone.filter(downloads.canRemove)
+        let bytes = onPhone.reduce(0) { $0 + Int64(library.size(of: $1)) }
         NavigationStack {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(downloads.totalBytes.formatted(.byteCount(style: .file)))
+                        Text(bytes.formatted(.byteCount(style: .file)))
                             .font(.system(size: 34, weight: .bold))
                             .contentTransition(.numericText())
-                        Text("\(downloads.downloadedCount) of \(library.tracks.count) tracks available offline")
+                        Text("\(onPhone.count) of \(library.tracks.count) tracks available offline")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .contentTransition(.numericText())
                     }
                     .padding(.vertical, 6)
-                    .animation(.smooth, value: downloads.downloadedCount)
+                    .animation(.smooth, value: onPhone.count)
                 }
 
-                Section("Collections") {
-                    ForEach(TrackKind.allCases) { kind in
-                        CollectionDownloadRow(kind: kind)
+                if !downloads.saves.isEmpty {
+                    Section("Saving from Radio") {
+                        ForEach(downloads.saves) { SaveRow(track: $0.track) }
                     }
+                }
+
+                Section {
+                    ForEach(library.sections) { SectionDownloadRow(section: $0) }
+                } header: {
+                    Text("Folders")
+                } footer: {
+                    Text("iCloud may remove downloads when this iPhone runs low on space. To always keep a folder here, touch and hold it in the Files app and choose Keep Downloaded.")
                 }
 
                 if downloads.isBusy {
@@ -143,13 +145,13 @@ struct DownloadsSheet: View {
                     }
                 }
 
-                if downloads.downloadedCount > 0 {
+                if !removable.isEmpty {
                     Section {
                         Button("Remove All Downloads", systemImage: "trash", role: .destructive) {
                             confirmRemoveAll = true
                         }
                     } footer: {
-                        Text("Downloaded tracks play without a connection. Tracks removed from PocketBase are deleted from this iPhone on the next sync. Songs saved from Radio stay until you remove them.")
+                        Text("Your music stays in iCloud Drive.")
                     }
                 }
             }
@@ -160,64 +162,92 @@ struct DownloadsSheet: View {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
             }
-            .confirmationDialog("Remove all \(downloads.downloadedCount) downloads?", isPresented: $confirmRemoveAll, titleVisibility: .visible) {
-                Button("Remove All", role: .destructive) { downloads.removeAll() }
+            .confirmationDialog("Remove \(removable.count) downloads from this iPhone?", isPresented: $confirmRemoveAll, titleVisibility: .visible) {
+                Button("Remove All", role: .destructive) { downloads.remove(removable) }
             } message: {
-                Text("This frees \(downloads.totalBytes.formatted(.byteCount(style: .file))). You can download them again any time.")
+                Text("Your music stays in iCloud Drive, and you can download it again any time.")
             }
         }
     }
 }
 
-private struct CollectionDownloadRow: View {
-    let kind: TrackKind
-    @Environment(Library.self) private var library
+private struct SaveRow: View {
+    let track: Track
     @Environment(Downloads.self) private var downloads
 
     var body: some View {
-        let tracks = library.tracks(of: kind)
-        let done = downloads.downloadedCount(in: tracks)
-        let total = tracks.count
-        let busy = tracks.contains { if case .downloading = downloads.state(for: $0) { true } else { downloads.state(for: $0) == .queued } }
+        HStack(spacing: 12) {
+            Artwork(track.cover(150), cornerRadius: 6).frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title).font(.body.weight(.medium))
+                Text(track.artist).font(.footnote).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+            if downloads.canDownload(track) {
+                Button("Try Again", systemImage: "arrow.clockwise") { downloads.download([track]) }
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.orange)
+            } else {
+                DownloadBadge(track: track, size: 18)
+            }
+        }
+        .swipeActions {
+            Button("Cancel", role: .destructive) { downloads.discard(track) }
+        }
+    }
+}
+
+private struct SectionDownloadRow: View {
+    let section: LibrarySection
+    @Environment(Downloads.self) private var downloads
+
+    var body: some View {
+        let done = section.tracks.count(where: downloads.isDownloaded)
+        let total = section.tracks.count
+        let removable = section.tracks.filter(downloads.canRemove)
+        let isBusy = section.tracks.contains(where: downloads.isInProgress)
 
         HStack(spacing: 14) {
             ZStack {
-                Circle().stroke(kind.accent.opacity(0.2), lineWidth: 4)
+                Circle().stroke(Color.highlight.opacity(0.2), lineWidth: 4)
                 Circle()
                     .trim(from: 0, to: total == 0 ? 0 : Double(done) / Double(total))
-                    .stroke(kind.accent, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .stroke(Color.highlight, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(.smooth, value: done)
             }
             .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(kind.title).font(.body.weight(.semibold))
-                Text("\(done) of \(total) downloaded")
+                Text(section.title).font(.body.weight(.semibold))
+                Text("\(done) of \(total) on this iPhone")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .contentTransition(.numericText())
             }
             Spacer()
-            Menu {
-                if done < total {
-                    Button("Download All \(total - done)", systemImage: "arrow.down.circle") { downloads.download(tracks) }
+            if done < total || isBusy || !removable.isEmpty {
+                Menu {
+                    if done < total {
+                        Button("Download All \(total - done)", systemImage: "arrow.down.circle") { downloads.download(section.tracks) }
+                    }
+                    if isBusy {
+                        Button("Stop", systemImage: "stop.circle") { downloads.cancel(section.tracks) }
+                    }
+                    if !removable.isEmpty {
+                        Button("Remove \(removable.count) Downloads", systemImage: "trash", role: .destructive) { downloads.remove(removable) }
+                    }
+                } label: {
+                    Image(systemName: done == total ? "checkmark.circle.fill" : (isBusy ? "ellipsis.circle" : "arrow.down.circle"))
+                        .font(.system(size: 24))
+                        .foregroundStyle(Color.highlight)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 44, height: 44)
                 }
-                if busy {
-                    Button("Stop", systemImage: "stop.circle") { tracks.forEach(downloads.cancel) }
-                }
-                if done > 0 {
-                    Button("Remove \(done) Downloads", systemImage: "trash", role: .destructive) { downloads.remove(tracks) }
-                }
-            } label: {
-                Image(systemName: done == total && total > 0 ? "checkmark.circle.fill" : (busy ? "ellipsis.circle" : "arrow.down.circle"))
-                    .font(.system(size: 24))
-                    .foregroundStyle(kind.accent)
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 44, height: 44)
+                .accessibilityLabel("\(section.title) download options")
             }
-            .accessibilityLabel("\(kind.title) download options")
         }
     }
 }

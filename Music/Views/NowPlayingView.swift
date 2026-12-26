@@ -29,7 +29,7 @@ struct NowPlayingView: View {
                             .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 30)), removal: .opacity))
                     } else {
                         Spacer(minLength: 16)
-                        Artwork(url: track.coverURL(thumb: 600), cornerRadius: 18)
+                        Artwork(track.cover(600), cornerRadius: 18)
                             .matchedGeometryEffect(id: "art", in: art)
                             .aspectRatio(1, contentMode: .fit)
                             .shadow(color: .black.opacity(0.5), radius: 30, y: 24)
@@ -50,7 +50,7 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { AmbientBackground(track: track) }
             .foregroundStyle(.white)
-            .task(id: track.id) { await lyrics.load(track) }
+            .task(id: track) { await lyrics.load(track) }
             .sheet(isPresented: $showQueue) {
                 QueueSheet()
                     .presentationDetents([.medium, .large])
@@ -73,13 +73,13 @@ struct NowPlayingView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .kerning(1.2)
                     .foregroundStyle(.white.opacity(0.7))
-                Text(radio.seed?.title ?? (track.remote == nil || library.isSaved(track) ? track.type.title : "YouTube Music"))
+                Text(radio.seed?.title ?? library.file(for: track).flatMap(library.section)?.title ?? "YouTube Music")
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
             }
             .animation(.easeInOut(duration: 0.25), value: radio.isActive)
             Spacer()
-            if track.remote != nil {
+            if !track.isFile {
                 SaveSongButton(track: track)
             } else {
                 Color.clear.frame(width: 44, height: 44)
@@ -113,7 +113,7 @@ struct NowPlayingView: View {
 
     private func compactHeader(_ track: Track) -> some View {
         HStack(spacing: 12) {
-            Artwork(url: track.coverURL(thumb: 600), cornerRadius: 8)
+            Artwork(track.cover(600), cornerRadius: 8)
                 .matchedGeometryEffect(id: "art", in: art)
                 .frame(width: 56, height: 56)
                 .shadow(color: .black.opacity(0.4), radius: 10, y: 6)
@@ -153,6 +153,10 @@ struct NowPlayingView: View {
 
             // Transport
             HStack(spacing: 0) {
+                modeButton("shuffle", isOn: player.isShuffled, label: "Shuffle", value: player.isShuffled ? "On" : "Off") {
+                    player.toggleShuffle()
+                }
+                Spacer()
                 transportButton("backward.fill", size: 34, label: "Previous track") { player.previous() }
                 Spacer()
                 Button { player.togglePlay() } label: {
@@ -168,8 +172,13 @@ struct NowPlayingView: View {
                 .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
                 Spacer()
                 transportButton("forward.fill", size: 34, label: "Next track") { player.next() }
+                Spacer()
+                modeButton(player.repeatMode == .one ? "repeat.1" : "repeat", isOn: player.repeatMode != .off, label: "Repeat",
+                           value: player.repeatMode.rawValue.capitalized) {
+                    player.cycleRepeatMode()
+                }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, -8)
             .padding(.vertical, 18)
 
             // Volume
@@ -228,6 +237,28 @@ struct NowPlayingView: View {
         }
     }
 
+    /// Shuffle and repeat. Radio decides on its own what comes next, so they're out of use there.
+    private func modeButton(_ symbol: String, isOn: Bool, label: String, value: String, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.25)) { action() }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(.white.opacity(isOn ? 1 : 0.5))
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(isOn ? 0.2 : 0)))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(radio.isActive)
+        .opacity(radio.isActive ? 0.35 : 1)
+        .sensoryFeedback(.selection, trigger: value)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+    }
+
     private func transportButton(_ symbol: String, size: CGFloat, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -257,7 +288,7 @@ private struct AmbientBackground: View {
     var body: some View {
         ZStack {
             Color(red: 0.07, green: 0.07, blue: 0.08)
-            Artwork(url: track.coverURL(thumb: 100), cornerRadius: 0)
+            Artwork(track.cover(150), cornerRadius: 0)
                 .scaleEffect(1.6)
                 .blur(radius: 70)
                 .saturation(1.5)
@@ -346,9 +377,9 @@ private struct NoLyricsView: View {
         VStack(spacing: 18) {
             LevelBars(isPlaying: player.isPlaying, color: .white.opacity(0.9), bars: 7, barWidth: 6, maxHeight: 56)
             VStack(spacing: 6) {
-                Text(track.type == .song ? "No lyrics found" : "Instrumental")
+                Text("No lyrics found")
                     .font(.system(size: 24, weight: .bold))
-                Text(track.type == .song ? "LRCLIB doesn’t have synced lyrics for this one." : "Nothing to sing along to — just listen.")
+                Text("LRCLIB doesn’t have synced lyrics for this one.")
                     .font(.system(size: 15))
                     .foregroundStyle(.white.opacity(0.7))
             }
@@ -402,7 +433,7 @@ private struct QueueRow: View {
     let track: Track
     var body: some View {
         HStack(spacing: 12) {
-            Artwork(url: track.coverURL(thumb: 100), cornerRadius: 6).frame(width: 40, height: 40)
+            Artwork(track.cover(150), cornerRadius: 6).frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title).font(.system(size: 15, weight: .medium))
                 HStack(spacing: 5) {
@@ -414,7 +445,9 @@ private struct QueueRow: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-            Text(track.seconds.clock).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+            if track.seconds > 0 {
+                Text(track.seconds.clock).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+            }
         }
         .contentShape(Rectangle())
         .contextMenu { DownloadMenuItems(track: track) }

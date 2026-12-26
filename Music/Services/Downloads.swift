@@ -4,36 +4,52 @@ import Observation
 import Synchronization
 import UIKit
 
-/// Keeps audio files on disk so tracks play without a connection.
-/// Files live in Application Support/Downloads/<recordID>.<ext>, excluded from iCloud backup.
+/// Brings tracks to the phone so they play without a connection.
 ///
-/// Transfers run on a background URLSession, so a bulk download keeps going when the phone
-/// locks or the app is suspended, and iOS relaunches the app to hand over finished files.
-/// Songs from Radio first need their address looked up, and long ones arrive in parts.
+/// Library files are iCloud's to download and store; this asks for them and watches them arrive.
+///
+/// Songs from Radio are downloaded from YouTube and then put into the user's folder, from where iCloud
+/// takes them to other devices. Those transfers run on a background URLSession, so they keep going when the
+/// phone locks or the app is suspended. Their address needs looking up first, and long ones arrive in parts.
 @Observable
 final class Downloads {
     enum State: Equatable {
         case none
         case queued
-        case downloading(Double)
+        case downloading(Double?)   // iCloud doesn't say how far it is
         case done
         case failed
     }
 
-    private(set) var states: [String: State] = [:]
-    private(set) var totalBytes: Int64 = 0
-    private var files: [String: URL] = [:]
+    /// A song from Radio on its way to the library.
+    struct Save: Codable, Identifiable {
+        let track: Track
+        /// The section to use if the track doesn't come with a folder.
+        var section: String?
+        var id: String { track.id }
+    }
+
+    private(set) var saves: [Save] = []
+    private var states: [String: State] = [:]
 
     /// iOS hands this over when it relaunches the app for finished background transfers.
     static var backgroundCompletion: (() -> Void)?
     static let sessionID = "me.limboy.music.downloads"
 
+    /// Files asked of iCloud that haven't arrived.
+    @ObservationIgnored private var awaited: [String: Track] = [:]
+    @ObservationIgnored private var watchTask: Task<Void, Never>?
+
     @ObservationIgnored private var tasks: [String: [URLSessionDownloadTask]] = [:]
     /// Radio songs whose address is being looked up, one at a time.
     @ObservationIgnored private var lookups: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastLookup: Task<Void, Never>?
-    @ObservationIgnored private var tracks: [String: Track] = [:]
+    /// Downloaded, but not in the user's folder yet.
+    @ObservationIgnored private var staged: [String: URL] = [:]
+    @ObservationIgnored private var adding: Set<String> = []
+    @ObservationIgnored private var hasRestored = false
     @ObservationIgnored private var session: URLSession!
+    @ObservationIgnored private let library: Library
 
     private let directory: URL = {
         var dir = URL.applicationSupportDirectory.appending(path: "Downloads", directoryHint: .isDirectory)
@@ -43,15 +59,18 @@ final class Downloads {
         try? dir.setResourceValues(values)
         return dir
     }()
+    private let savesURL = URL.applicationSupportDirectory.appending(path: "saves.json")
 
-    init() {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        for url in urls where !url.lastPathComponent.hasPrefix(".") {
-            let id = url.deletingPathExtension().lastPathComponent
-            files[id] = url
-            states[id] = .done
+    init(library: Library) {
+        self.library = library
+        saves = (try? JSONDecoder().decode([Save].self, from: Data(contentsOf: savesURL))) ?? []
+        saves += Legacy.takeSaves().filter { old in !saves.contains { $0.id == old.id } }
+        persistSaves()
+        Legacy.forgetSaves(ifKeptIn: savesURL)
+        for save in saves {
+            let file = directory.appending(path: "\(save.id).m4a")
+            if FileManager.default.fileExists(atPath: file.path) { staged[save.id] = file }
         }
-        recomputeSize()
 
         let bridge = SessionBridge(
             directory: directory,
@@ -83,51 +102,230 @@ final class Downloads {
 
     // MARK: Queries
 
-    func state(for track: Track) -> State { states[track.id] ?? .none }
-
-    func isDownloaded(_ track: Track) -> Bool { files[track.id] != nil }
-
-    func localURL(for track: Track) -> URL? { files[track.id] }
-
-    func downloadedCount(in tracks: [Track]) -> Int { tracks.reduce(0) { $0 + (files[$1.id] != nil ? 1 : 0) } }
-
-    var downloadedCount: Int { files.count }
-
-    var inProgress: [String] {
-        states.compactMap { id, s in
-            switch s { case .queued, .downloading: id; default: nil }
+    func state(for track: Track) -> State {
+        if let state = states[track.id] { return state }
+        guard let file = library.file(for: track) else { return .none }
+        if let state = states[file.id] { return state }
+        return switch library.cloudState(file) {
+        case .downloaded: .done
+        case .notInCloud: track.isFile ? .none : .done   // always on the phone, so nothing to point out
+        case .remote, nil: .none
         }
     }
 
-    var isBusy: Bool { !inProgress.isEmpty }
+    /// Whether the track is on the phone, either way.
+    func isDownloaded(_ track: Track) -> Bool {
+        library.file(for: track).map(library.isLocal) ?? false
+    }
+
+    func canDownload(_ track: Track) -> Bool {
+        switch state(for: track) {
+        case .none, .failed: !isDownloaded(track)
+        case .queued, .downloading, .done: false
+        }
+    }
+
+    /// Whether the phone's copy can go because iCloud has another.
+    func canRemove(_ track: Track) -> Bool {
+        guard case .downloaded = library.cloudState(track) else { return false }
+        return true
+    }
+
+    func isInProgress(_ track: Track) -> Bool {
+        switch state(for: track) {
+        case .queued, .downloading: true
+        case .none, .done, .failed: false
+        }
+    }
+
+    var isBusy: Bool { states.values.contains { $0 != .failed } }
 
     // MARK: Actions
 
     func download(_ list: [Track]) {
-        for t in list where files[t.id] == nil && tasks[t.id] == nil && lookups[t.id] == nil {
-            tracks[t.id] = t
-            states[t.id] = .queued
-            if let remote = t.remote {
-                lookUp(t.id, remote)
-            } else {
-                let ext = (t.song as NSString).pathExtension
-                start(t.id, [(t.audioURL, Transfer(file: "\(t.id).\(ext.isEmpty ? "mp3" : ext)"))])
+        var files: [Track] = []
+        for track in list where canDownload(track) {
+            if let file = library.file(for: track) {
+                files.append(file)
+            } else if !track.isFile {
+                save(track)
             }
+        }
+        request(files)
+    }
+
+    func cancel(_ list: [Track]) {
+        var files: [Track] = []
+        for track in list where isInProgress(track) {
+            states[track.id] = nil
+            if track.isFile {
+                awaited[track.id] = nil
+                files.append(track)
+            } else {
+                discard(track)
+            }
+        }
+        // There's no taking back a request, but this makes iCloud drop what it hasn't finished.
+        let urls = files.compactMap(library.url)
+        Task { for url in urls { try? await CloudFile.evict(url) } }
+    }
+
+    /// Gives up on saving a song, also when that failed.
+    func discard(_ track: Track) {
+        stop(track.id)
+        states[track.id] = nil
+        forget(track.id)
+    }
+
+    func cancelAll() {
+        cancel(saves.map(\.track) + Array(awaited.values))
+    }
+
+    /// Frees the space on the phone; the files stay in iCloud.
+    func remove(_ list: [Track]) {
+        var files = list.filter(canRemove).compactMap { track in library.url(for: track).map { (track, $0) } }.makeIterator()
+        Task {
+            await withTaskGroup(of: Track?.self) { group in
+                func removeNext() {
+                    guard let (track, url) = files.next() else { return }
+                    group.addTask { (try? await CloudFile.evict(url)) == nil ? nil : track }
+                }
+                for _ in 0..<6 { removeNext() }
+                for await track in group {
+                    if let track { library.left(track) }
+                    removeNext()
+                }
+            }
+            library.persist()
         }
     }
 
-    private func lookUp(_ id: String, _ remote: Track.Remote) {
+    // MARK: From iCloud
+
+    private func request(_ files: [Track]) {
+        guard !files.isEmpty else { return }
+        for file in files {
+            states[file.id] = .queued
+            awaited[file.id] = file
+        }
+        Task {
+            await library.open()
+            let requests = files.compactMap { file in library.url(for: file).map { (file.id, $0) } }
+            let failed = await Task.detached {
+                requests.filter { (try? CloudFile.request($0.1)) == nil }.map(\.0)
+            }.value
+            for id in failed where awaited.removeValue(forKey: id) != nil { states[id] = .failed }
+            watch()
+        }
+    }
+
+    /// Picks up requests from before the app was closed.
+    func followRequests() {
+        for track in library.tracks where awaited[track.id] == nil {
+            guard case .remote(requested: true) = library.cloudState(track) else { continue }
+            awaited[track.id] = track
+            states[track.id] = .queued
+        }
+        watch()
+    }
+
+    private func watch() {
+        guard watchTask == nil, !awaited.isEmpty else { return }
+        watchTask = Task {
+            while !awaited.isEmpty {
+                for (id, track) in awaited where library.cloudState(track) == nil {   // deleted meanwhile
+                    awaited[id] = nil
+                    states[id] = nil
+                }
+                let files = awaited.values.compactMap { track in library.url(for: track).map { (track, $0) } }
+                let arrived = await Task.detached {
+                    files.filter { FolderScanner.cloudState(of: $0.1).isLocal }.map(\.0)
+                }.value
+                for track in arrived where awaited.removeValue(forKey: track.id) != nil {
+                    await library.arrived(track)
+                    states[track.id] = nil
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            watchTask = nil
+        }
+    }
+
+    /// The track's file, once it's on the phone and has been read.
+    func fetch(_ track: Track) async throws -> URL {
+        await library.open()
+        guard let url = library.url(for: track) else { throw Library.FolderError.noFolder }
+        states[track.id] = .downloading(nil)
+        awaited[track.id] = track
+        watch()
+        do {
+            try await CloudFile.fetch(url)
+        } catch {
+            // If only the wait was cancelled, iCloud carries on and `watch` sees the file arrive.
+            if !Task.isCancelled {
+                awaited[track.id] = nil
+                states[track.id] = nil
+            }
+            throw error
+        }
+        await library.arrived(track)
+        awaited[track.id] = nil
+        states[track.id] = nil
+        return url
+    }
+
+    /// Gets a file before it's needed.
+    func prepare(_ track: Track) {
+        guard !library.isLocal(track), awaited[track.id] == nil, let url = library.url(for: track) else { return }
+        Task {
+            guard await Task.detached(operation: { (try? CloudFile.request(url)) != nil }).value else { return }
+            awaited[track.id] = track
+            watch()
+        }
+    }
+
+    // MARK: From YouTube
+
+    private func save(_ track: Track) {
+        if !saves.contains(where: { $0.id == track.id }) {
+            saves.append(Save(track: track))
+            persistSaves()
+        }
+        if staged[track.id] != nil { addToLibrary(track.id) } else { lookUp(track) }
+    }
+
+    private func forget(_ id: String) {
+        saves.removeAll { $0.id == id }
+        persistSaves()
+        if let file = staged.removeValue(forKey: id) { try? FileManager.default.removeItem(at: file) }
+    }
+
+    private func persistSaves() {
+        if let data = try? JSONEncoder().encode(saves) { try? data.write(to: savesURL, options: .atomic) }
+    }
+
+    /// Goes on with songs that were being saved when the app was closed.
+    func resumeSaves() {
+        guard hasRestored, !library.roots.isEmpty else { return }
+        for save in saves where states[save.id] == nil {
+            if staged[save.id] != nil { addToLibrary(save.id) } else { lookUp(save.track) }
+        }
+    }
+
+    private func lookUp(_ track: Track) {
+        guard let videoID = track.videoID, tasks[track.id] == nil, lookups[track.id] == nil else { return }
+        let id = track.id
+        states[id] = .queued
         let previous = lastLookup
         let background = BackgroundTime()
         let task = Task { [weak self] in
             defer { background.end() }
             await previous?.value
             guard !Task.isCancelled else { return }
-            let file = await Self.findFile(remote.videoID)
+            let file = await Self.findFile(videoID)
             guard let self, !Task.isCancelled else { return }
             self.lookups[id] = nil
             guard let file else {
-                self.tracks[id] = nil
                 self.states[id] = .failed
                 return
             }
@@ -165,25 +363,12 @@ final class Downloads {
         tasks[id]?.forEach { $0.resume() }
     }
 
-    func cancel(_ track: Track) {
-        stop(track.id)
-        if files[track.id] == nil { states[track.id] = nil }
-    }
-
-    func cancelAll() {
-        for id in Set(tasks.keys).union(lookups.keys) {
-            stop(id)
-            if files[id] == nil { states[id] = nil }
-        }
-    }
-
     private func stop(_ id: String) {
         lookups.removeValue(forKey: id)?.cancel()
         if let running = tasks.removeValue(forKey: id) {
             running.forEach { $0.cancel() }
             removeParts(id)
         }
-        tracks[id] = nil
     }
 
     private func removeParts(_ id: String) {
@@ -193,38 +378,29 @@ final class Downloads {
         }
     }
 
-    func remove(_ list: [Track]) {
-        for t in list {
-            cancel(t)
-            if let url = files.removeValue(forKey: t.id) {
-                try? FileManager.default.removeItem(at: url)
+    /// Makes a finished download into a proper file in the user's folder.
+    private func addToLibrary(_ id: String) {
+        guard let save = saves.first(where: { $0.id == id }), let source = staged[id], adding.insert(id).inserted else { return }
+        states[id] = .downloading(1)
+        let background = BackgroundTime()
+        Task {
+            defer {
+                adding.remove(id)
+                background.end()
             }
-            states[t.id] = nil
+            do {
+                var cover: Data?
+                if let url = save.track.cover(Covers.size)?.url { cover = try? await URLSession.shared.data(from: url).0 }
+                let file = try await RadioFile.make(from: source, for: save.track, cover: cover)
+                defer { try? FileManager.default.removeItem(at: file) }
+                guard saves.contains(where: { $0.id == id }) else { return }   // cancelled meanwhile
+                try await library.add(file, for: save.track, preferred: save.section)
+                forget(id)
+                states[id] = nil
+            } catch {
+                states[id] = .failed   // the download is kept, so trying again only repeats this part
+            }
         }
-        recomputeSize()
-    }
-
-    func removeAll() {
-        cancelAll()
-        for url in files.values { try? FileManager.default.removeItem(at: url) }
-        files.removeAll()
-        states.removeAll()
-        recomputeSize()
-    }
-
-    /// Drop files for tracks that were deleted from PocketBase.
-    func prune(keeping ids: Set<String>) {
-        for id in tasks.keys where !ids.contains(id) {
-            stop(id)
-            states[id] = nil
-        }
-        let stale = files.keys.filter { !ids.contains($0) }
-        guard !stale.isEmpty else { return }
-        for id in stale {
-            if let url = files.removeValue(forKey: id) { try? FileManager.default.removeItem(at: url) }
-            states[id] = nil
-        }
-        recomputeSize()
     }
 
     // MARK: Session events
@@ -233,7 +409,8 @@ final class Downloads {
         let known = Set(tasks.keys)
         for task in running {
             guard let id = Transfer(task)?.id else { task.cancel(); continue }
-            guard files[id] == nil, !known.contains(id) else { continue }
+            guard saves.contains(where: { $0.id == id }), staged[id] == nil else { task.cancel(); continue }
+            guard !known.contains(id) else { continue }
             tasks[id, default: []].append(task)
             // A song in parts shows its progress with the next bytes that arrive.
             let expected = task.countOfBytesExpectedToReceive
@@ -241,6 +418,8 @@ final class Downloads {
                 ? .downloading(Double(task.countOfBytesReceived) / Double(expected))
                 : .queued
         }
+        hasRestored = true
+        resumeSaves()
     }
 
     /// Ignores events from a task that has since been cancelled or replaced.
@@ -250,49 +429,85 @@ final class Downloads {
 
     private func progressed(_ id: String, task: Int, fraction: Double) {
         guard isCurrent(id, task) else { return }
-        if case .downloading(let old) = states[id], fraction - old < 0.02, fraction < 1 { return }
+        if case .downloading(let old?) = states[id], fraction - old < 0.02, fraction < 1 { return }
         states[id] = .downloading(fraction)
     }
 
     private func finished(_ id: String, task: Int, file: URL?) {
-        guard isCurrent(id, task) else {
-            // A finished file from a task we no longer track (e.g. after relaunch) is still good.
-            if let file, files[id] == nil, FileManager.default.fileExists(atPath: file.path) {
-                files[id] = file
-                states[id] = .done
-                recomputeSize()
+        let save = saves.first { $0.id == id }
+        if isCurrent(id, task) {
+            stop(id)   // if one part failed, the others are no use
+            if file == nil {
+                states[id] = .failed
+                // The address may be what's wrong; get a new one next time.
+                if let videoID = save?.track.videoID {
+                    Task { await YouTubeMusic.shared.forgetStream(for: videoID) }
+                }
             }
+        }
+        // A finished file from a task we no longer track (e.g. after relaunch) is still good.
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return }
+        guard save != nil else {
+            try? FileManager.default.removeItem(at: file)
             return
         }
-        let track = tracks[id]
-        stop(id)   // if one part failed, the others are no use
-        guard let file else {
-            states[id] = .failed
-            // The address may be what's wrong; get a new one next time.
-            if let remote = track?.remote {
-                Task { await YouTubeMusic.shared.forgetStream(for: remote.videoID) }
-            }
-            return
+        staged[id] = file
+        addToLibrary(id)
+    }
+}
+
+/// Deals with what earlier versions, which got their library from a server, left on the phone.
+nonisolated enum Legacy {
+    private struct SavedSong: Decodable {
+        struct Remote: Decodable {
+            let videoID: String
+            let artwork: URL?
         }
-        files[id] = file
-        states[id] = .done
-        totalBytes += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        // Keep artwork warm for offline use.
-        if let track {
-            Task { await ImageCache.shared.prefetch(track.artworkURLs) }
+        let name: String
+        let singer: String
+        let album: String
+        let type: String
+        let duration: String
+        let remote: Remote
+    }
+
+    private static let saves = URL.applicationSupportDirectory.appending(path: "saved.json")
+
+    /// Songs saved from Radio existed only on the phone. They go into the folder that matches their old category.
+    static func takeSaves() -> [Downloads.Save] {
+        guard let data = try? Data(contentsOf: saves),
+              let songs = try? JSONDecoder().decode([SavedSong].self, from: data) else { return [] }
+        return songs.map { song in
+            let time = song.duration.split(separator: ":").compactMap { Double($0) }
+            let found = YouTubeSong(videoID: song.remote.videoID, title: song.name, artist: song.singer, album: song.album,
+                                    duration: time.count == 2 ? time[0] * 60 + time[1] : 0, artwork: song.remote.artwork)
+            let section = ["song": "Songs", "jazz": "Jazz", "piano": "Piano"][song.type]
+            return Downloads.Save(track: Track(found, folder: nil), section: section)
         }
     }
 
-    private func recomputeSize() {
-        totalBytes = files.values.reduce(Int64(0)) { sum, url in
-            sum + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    static func forgetSaves(ifKeptIn file: URL) {
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        try? FileManager.default.removeItem(at: saves)
+    }
+
+    /// Downloads and covers of the server's songs, which nothing would play or remove any more.
+    @concurrent static func removeServerFiles() async {
+        let files = FileManager.default
+        let support = URL.applicationSupportDirectory
+        guard files.fileExists(atPath: support.appending(path: "library.json").path) else { return }
+        let downloads = support.appending(path: "Downloads")
+        for name in (try? files.contentsOfDirectory(atPath: downloads.path)) ?? [] where !name.hasPrefix("yt-") && !name.hasPrefix(".") {
+            try? files.removeItem(at: downloads.appending(path: name))
         }
+        try? files.removeItem(at: support.appending(path: "Artwork"))
+        try? files.removeItem(at: support.appending(path: "library.json"))
     }
 }
 
 /// What a download task is for, kept in its `taskDescription` so it survives a relaunch.
 nonisolated private struct Transfer {
-    let file: String   // <recordID>.<ext>
+    let file: String   // <track ID>.m4a
     var part = 0
     var parts = 1
     /// Of all parts together.

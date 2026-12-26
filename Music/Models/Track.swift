@@ -1,119 +1,87 @@
-import SwiftUI
+import Foundation
 
-nonisolated enum TrackKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case song, jazz, piano
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .song: "Songs"
-        case .jazz: "Jazz"
-        case .piano: "Piano"
-        }
-    }
-
-    var accent: Color {
-        switch self {
-        case .song: Color(red: 1.00, green: 0.48, blue: 0.35)   // #FF7A59
-        case .jazz: Color(red: 0.90, green: 0.71, blue: 0.40)   // #E5B567
-        case .piano: Color(red: 0.62, green: 0.72, blue: 1.00)  // #9DB8FF
-        }
-    }
+/// A folder in the library: one the user chose, or one somewhere inside it.
+nonisolated struct Location: Codable, Hashable, Sendable {
+    /// The chosen folder's ID.
+    let root: UUID
+    /// Folder names from there down. Empty for the chosen folder itself.
+    let folders: [String]
 }
 
-/// One record from the PocketBase `music` collection, or a song from Radio.
+/// An audio file in the library, or a song Radio streams from YouTube Music.
 nonisolated struct Track: Codable, Identifiable, Hashable, Sendable {
     let id: String
-    let name: String
-    let singer: String
-    let album: String
-    let type: TrackKind
-    let duration: String   // "mm:ss"
-    let cover: String      // file name
-    let song: String       // audio file name
-    var created: String    // or when a song from Radio was saved
-    let meta: Meta?
-    /// Set for songs Radio brings in from YouTube Music, which aren't in PocketBase.
-    let remote: Remote?
+    var title: String
+    var artist: String
+    var album: String
+    var seconds: TimeInterval   // 0 until the file has been read
+    var artwork: URL?           // a file on this phone, or an address on Google's image server
+    /// Where the file is. For a song from Radio, where it goes if it's saved.
+    var folder: Location?
+    /// Nil for a song from Radio.
+    var fileName: String?
+    /// Known for songs from Radio, also after they've been saved as a file.
+    var videoID: String?
 
-    struct Remote: Codable, Hashable, Sendable {
-        let videoID: String
-        let artwork: URL?
-    }
-
-    struct Meta: Codable, Hashable, Sendable {
-        let lrc: String?
-    }
-
-    var title: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var artist: String { singer.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var seconds: TimeInterval {
-        let parts = duration.split(separator: ":").compactMap { Double($0) }
-        guard parts.count == 2 else { return 0 }
-        return parts[0] * 60 + parts[1]
-    }
-
-    var embeddedLRC: String? {
-        guard let lrc = meta?.lrc, !lrc.isEmpty else { return nil }
-        return lrc
-    }
-
-    var audioURL: URL { PocketBase.fileURL(recordID: id, file: song) }
-
-    func coverURL(thumb: Int? = 400) -> URL? {
-        if let remote { return remote.artworkURL(size: thumb ?? 544) }
-        guard !cover.isEmpty else { return nil }
-        return PocketBase.fileURL(recordID: id, file: cover, thumb: thumb)
-    }
-
-    /// Every cover size the UI shows; fetched together so a downloaded track looks right offline.
-    var artworkURLs: [URL?] { [coverURL(thumb: 100), coverURL(thumb: 400), coverURL(thumb: 600)] }
+    var isFile: Bool { fileName != nil }
 
     var subtitle: String {
-        album.isEmpty ? artist : "\(artist) · \(album)"
+        [artist, album].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    // Tolerant decoding: PocketBase sends empty strings / nulls for missing fields.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        singer = (try? c.decode(String.self, forKey: .singer)) ?? ""
-        album = (try? c.decode(String.self, forKey: .album)) ?? ""
-        type = (try? c.decode(TrackKind.self, forKey: .type)) ?? .song
-        duration = (try? c.decode(String.self, forKey: .duration)) ?? "0:00"
-        cover = (try? c.decode(String.self, forKey: .cover)) ?? ""
-        song = (try? c.decode(String.self, forKey: .song)) ?? ""
-        created = (try? c.decode(String.self, forKey: .created)) ?? ""
-        meta = try? c.decode(Meta.self, forKey: .meta)
-        remote = try? c.decode(Remote.self, forKey: .remote)
-    }
-
-    /// A song from Radio. It takes the kind of the track the station started from, which decides
-    /// its accent color and whether to look for lyrics.
-    init(_ song: YouTubeSong, kind: TrackKind) {
-        id = "yt-\(song.videoID)"
-        name = song.title
-        singer = song.artist
-        album = song.album
-        type = kind
-        duration = song.duration.clock
-        cover = ""
-        self.song = ""
-        created = ""
-        meta = nil
-        remote = Remote(videoID: song.videoID, artwork: song.artwork)
+    func cover(_ pixels: Int) -> Cover? {
+        artwork.map { Cover(source: $0, pixels: pixels) }
     }
 }
 
-nonisolated extension Track.Remote {
+nonisolated extension Track {
+    /// A song from Radio. It belongs with the track the station started from.
+    init(_ song: YouTubeSong, folder: Location?) {
+        id = "yt-\(song.videoID)"
+        title = song.title
+        artist = song.artist
+        album = song.album
+        seconds = song.duration
+        artwork = song.artwork
+        self.folder = folder
+        fileName = nil
+        videoID = song.videoID
+    }
+}
+
+/// Cover art at a certain size.
+nonisolated struct Cover: Hashable, Sendable {
+    let source: URL
+    let pixels: Int
+
     /// Google's image server takes the size at the end of the address: …=w544-h544-l90-rj
-    func artworkURL(size: Int) -> URL? {
-        guard let artwork else { return nil }
-        let sized = artwork.absoluteString.replacing(/=w\d+-h\d+/, with: "=w\(size)-h\(size)")
-        return URL(string: sized)
+    var url: URL {
+        guard !source.isFileURL else { return source }
+        let sized = source.absoluteString.replacing(/=w\d+-h\d+/, with: "=w\(pixels)-h\(pixels)")
+        return URL(string: sized) ?? source
+    }
+}
+
+/// What the library shows as one tab: a folder directly inside a chosen folder, with everything below it,
+/// or the files that sit in the chosen folder itself.
+nonisolated struct LibrarySection: Identifiable, Sendable {
+    /// Files that share a folder. The heading is empty for those not in a deeper one.
+    struct Group: Identifiable, Sendable {
+        let heading: String
+        let tracks: [Track]
+        var id: String { heading }
+    }
+
+    let id: String
+    let title: String
+    let groups: [Group]
+    let tracks: [Track]
+
+    init(id: String, title: String, groups: [Group]) {
+        self.id = id
+        self.title = title
+        self.groups = groups
+        tracks = groups.flatMap(\.tracks)
     }
 }
 

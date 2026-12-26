@@ -3,6 +3,19 @@ import MediaPlayer
 import Observation
 import UIKit
 
+/// What happens when the queue, or a song, comes to its end.
+enum RepeatMode: String {
+    case off, all, one
+
+    var next: RepeatMode {
+        switch self {
+        case .off: .all
+        case .all: .one
+        case .one: .off
+        }
+    }
+}
+
 @Observable
 final class Player {
     private(set) var queue: [Track] = []
@@ -12,6 +25,7 @@ final class Player {
     private(set) var duration: TimeInterval = 0
     private(set) var isRadio = false
     private(set) var isShuffled = UserDefaults.standard.bool(forKey: Player.shuffleKey)
+    private(set) var repeatMode = UserDefaults.standard.string(forKey: Player.repeatKey).flatMap(RepeatMode.init) ?? .all
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     var upNext: [Track] { queue.indices.contains(index + 1) ? Array(queue[(index + 1)...]) : [] }
@@ -21,9 +35,10 @@ final class Player {
     /// The list as the user saw it, so shuffle can be turned off again.
     @ObservationIgnored private var order: [Track] = []
     private static let shuffleKey = "shuffleEnabled"
+    private static let repeatKey = "repeatMode"
 
     private var isStalled = false
-    /// Looking up where a radio song streams from.
+    /// Waiting for iCloud to download the file, or looking up where a radio song streams from.
     private var isResolving = false
     /// Radio's queue ran out; the next song plays as soon as it's found.
     private(set) var isAwaitingRadio = false
@@ -32,7 +47,7 @@ final class Player {
     @ObservationIgnored private var saved: (order: [Track], anchor: Track?) = ([], nil)
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var itemObservation: NSKeyValueObservation?
-    /// Radio songs in a row that wouldn't play, and the one that was given a second try.
+    /// Tracks in a row that wouldn't play, and the one that was given a second try.
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var retriedID: String?
 
@@ -47,15 +62,18 @@ final class Player {
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var isSeeking = false
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private let library: Library
     @ObservationIgnored private let downloads: Downloads
     @ObservationIgnored private let connectivity: Connectivity
 
     /// Offline, only downloaded tracks can play.
     func isPlayable(_ track: Track) -> Bool {
-        connectivity.isOnline || downloads.isDownloaded(track)
+        if track.isFile, !library.isReachable(track) { return false }
+        return connectivity.isOnline || downloads.isDownloaded(track)
     }
 
-    init(downloads: Downloads, connectivity: Connectivity) {
+    init(library: Library, downloads: Downloads, connectivity: Connectivity) {
+        self.library = library
         self.downloads = downloads
         self.connectivity = connectivity
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
@@ -72,8 +90,7 @@ final class Player {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.failures = 0
-                self?.advance(by: 1, wrap: true)
+                self?.trackEnded()
             }
         })
 
@@ -92,6 +109,21 @@ final class Player {
         }
 
         setupRemoteCommands()
+        library.onTracksChange = { [weak self] in self?.update($0) }
+    }
+
+    /// Titles, covers and lengths become known as files are read.
+    private func update(_ tracks: [String: Track]) {
+        let old = current
+        let fresh = queue.map { tracks[$0.id] ?? $0 }
+        guard fresh != queue else { return }
+        queue = fresh
+        order = order.map { tracks[$0.id] ?? $0 }
+        saved.order = saved.order.map { tracks[$0.id] ?? $0 }
+        guard let track = current, track != old else { return }
+        if duration == 0 { duration = track.seconds }
+        updateNowPlayingInfo()
+        if track.artwork != old?.artwork { loadArtwork(for: track) }
     }
 
     // MARK: Transport
@@ -107,8 +139,9 @@ final class Player {
         load()
     }
 
-    /// Play a whole list from the top, or from a random track when shuffle is on.
-    func playAll(_ list: [Track]) {
+    /// Plays a whole list, from the top or shuffled. Shuffle stays that way for what's played next.
+    func playAll(_ list: [Track], shuffled: Bool) {
+        setShuffled(shuffled)
         let playable = list.filter(isPlayable)
         guard let first = isShuffled ? playable.randomElement() : playable.first else { return }
         play(first, in: playable)
@@ -118,10 +151,19 @@ final class Player {
     /// turning it off returns to the list's original order without interrupting playback.
     /// Radio's queue keeps its own order, so there it only takes effect once radio ends.
     func toggleShuffle() {
-        isShuffled.toggle()
-        UserDefaults.standard.set(isShuffled, forKey: Self.shuffleKey)
+        setShuffled(!isShuffled)
         guard let track = current, !isRadio else { return }
         buildQueue(around: track)
+    }
+
+    private func setShuffled(_ on: Bool) {
+        isShuffled = on
+        UserDefaults.standard.set(on, forKey: Self.shuffleKey)
+    }
+
+    func cycleRepeatMode() {
+        repeatMode = repeatMode.next
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: Self.repeatKey)
     }
 
     private func buildQueue(around track: Track) {
@@ -140,7 +182,7 @@ final class Player {
 
     func resume() {
         guard current != nil else { return }
-        // A radio song that couldn't be loaded: try it again.
+        // A track that couldn't be loaded: try it again.
         if player.currentItem == nil, !isResolving, !isAwaitingRadio { return load() }
         try? AVAudioSession.sharedInstance().setActive(true)
         player.play()
@@ -156,11 +198,11 @@ final class Player {
 
     func next() {
         failures = 0
-        advance(by: 1, wrap: true)
+        advance(by: 1)
     }
 
     func previous() {
-        if currentTime > 3 { seek(to: 0) } else { advance(by: -1, wrap: true) }
+        if currentTime > 3 { seek(to: 0) } else { advance(by: -1) }
     }
 
     func playFromQueue(_ track: Track) {
@@ -222,16 +264,23 @@ final class Player {
     private func continueAfterWaiting() {
         let wasPlaying = isPlaying
         isAwaitingRadio = false
-        advance(by: 1, wrap: !isRadio)
+        advance(by: 1)
         if !wasPlaying { pause() }
     }
 
     // MARK: Internals
 
-    private func advance(by delta: Int, wrap: Bool) {
+    private func trackEnded() {
+        failures = 0
+        guard repeatMode == .one, !isRadio else { return advance(by: 1) }
+        seek(to: 0)
+        player.play()
+    }
+
+    private func advance(by delta: Int) {
         guard !queue.isEmpty else { return }
         // Radio goes on rather than round: nothing comes before its first song, and more will follow its last.
-        let wrap = wrap && !isRadio
+        let wrap = repeatMode != .off && !isRadio
         // Skip tracks that can't play right now (offline and not downloaded).
         var i = index
         for _ in 0..<queue.count {
@@ -244,7 +293,7 @@ final class Player {
                 return
             }
         }
-        if isRadio, delta < 0 {
+        if delta < 0 {
             seek(to: 0)
         } else if isRadio {
             guard !isAwaitingRadio else { return }
@@ -254,6 +303,8 @@ final class Player {
             isAwaitingRadio = true
             onQueueExhausted()
         } else {
+            // The end: Play starts the last song over.
+            seek(to: 0)
             pause()
         }
     }
@@ -267,12 +318,17 @@ final class Player {
         currentTime = start
         duration = track.seconds
         isPlaying = true
-        if let file = downloads.localURL(for: track) {
-            begin(AVPlayerItem(url: file), for: track, needsEndTime: track.remote != nil)
-        } else if let remote = track.remote {
-            loadRemote(track, remote, at: start)
+        if let file = library.file(for: track) {
+            if library.isLocal(file), let url = library.url(for: file) {
+                begin(AVPlayerItem(asset: AudioTags.precise(url)), for: track, at: start)
+            } else {
+                loadFromCloud(file, for: track, at: start)
+            }
+        } else if let videoID = track.videoID {
+            loadStream(videoID, for: track, at: start)
         } else {
-            begin(AVPlayerItem(url: track.audioURL), for: track)
+            player.replaceCurrentItem(with: nil)   // the file is gone
+            pause()
         }
         updateNowPlayingInfo()
         loadArtwork(for: track)
@@ -294,7 +350,7 @@ final class Player {
         if isPlaying { player.play() }
 
         guard !needsEndTime else { return }
-        // The PocketBase "duration" is a hint; prefer the real one once known.
+        // The listed length may be missing or rounded.
         Task { [weak self] in
             if let d = try? await item.asset.load(.duration), d.seconds.isFinite, d.seconds > 0 {
                 guard let self, self.current?.id == track.id else { return }
@@ -304,18 +360,33 @@ final class Player {
         }
     }
 
-    private func loadRemote(_ track: Track, _ remote: Track.Remote, at start: TimeInterval) {
+    private func loadFromCloud(_ file: Track, for track: Track, at start: TimeInterval) {
+        load { [downloads] in
+            AVPlayerItem(asset: AudioTags.precise(try await downloads.fetch(file)))
+        } then: { [weak self] item in
+            self?.begin(item, for: track, at: start)
+        }
+    }
+
+    private func loadStream(_ videoID: String, for track: Track, at start: TimeInterval) {
+        load {
+            try await YouTubeMusic.shared.stream(for: videoID)
+        } then: { [weak self] stream in
+            self?.begin(AVPlayerItem(url: stream.url), for: track, at: start, needsEndTime: stream.isProgressive)
+        }
+    }
+
+    private func load<Source>(_ find: @escaping () async throws -> Source, then play: @escaping (Source) -> Void) {
         player.replaceCurrentItem(with: nil)
         isResolving = true
         // Between songs nothing is playing, so without this iOS could suspend the app when it's in the background.
         let background = BackgroundTime()
         loadTask = Task { [weak self] in
             defer { background.end() }
-            let stream = try? await YouTubeMusic.shared.stream(for: remote.videoID)
+            let source = try? await find()
             guard let self, !Task.isCancelled else { return }
             self.isResolving = false
-            guard let stream else { return self.skipFailed() }
-            self.begin(AVPlayerItem(url: stream.url), for: track, at: start, needsEndTime: stream.isProgressive)
+            if let source { play(source) } else { self.skipFailed() }
         }
     }
 
@@ -323,13 +394,13 @@ final class Player {
         guard item === player.currentItem else { return }
         if item.status == .readyToPlay {
             prepareNext()
-        } else if item.status == .failed, let remote = track.remote {
-            // The address may have expired or belong to another network: get a new one and pick up where it stopped.
+        } else if item.status == .failed {
+            // A stream's address may have expired or belong to another network: get a new one and pick up where it stopped.
             let position = currentTime
             Task {
-                await YouTubeMusic.shared.forgetStream(for: remote.videoID)
+                if let videoID = track.videoID { await YouTubeMusic.shared.forgetStream(for: videoID) }
                 guard item === player.currentItem else { return }
-                guard retriedID != track.id else { return skipFailed() }
+                guard library.file(for: track) == nil, retriedID != track.id else { return skipFailed() }
                 retriedID = track.id
                 let wasPlaying = isPlaying
                 load(at: position)
@@ -338,12 +409,12 @@ final class Player {
         }
     }
 
-    /// Moves past a radio song that won't play, but gives up if several in a row fail.
+    /// Moves past a track that won't play, but gives up if several in a row fail.
     private func skipFailed() {
         retriedID = nil
         failures += 1
         if failures < 4 {
-            advance(by: 1, wrap: true)
+            advance(by: 1)
         } else {
             failures = 0
             player.replaceCurrentItem(with: nil)
@@ -351,10 +422,14 @@ final class Player {
         }
     }
 
-    /// Looks up the next radio song's stream early, so it starts right away, even in the background.
+    /// Gets the next track ready early, so it starts right away, even in the background.
     private func prepareNext() {
-        guard let next = upNext.first, let remote = next.remote, !downloads.isDownloaded(next) else { return }
-        Task { _ = try? await YouTubeMusic.shared.stream(for: remote.videoID) }
+        guard let next = upNext.first, !downloads.isDownloaded(next) else { return }
+        if let file = library.file(for: next) {
+            downloads.prepare(file)
+        } else if let videoID = next.videoID {
+            Task { _ = try? await YouTubeMusic.shared.stream(for: videoID) }
+        }
     }
 
     // MARK: Lock screen / Control Center
@@ -407,7 +482,7 @@ final class Player {
         artwork = nil
         artworkTask?.cancel()
         artworkTask = Task { [weak self] in
-            guard let image = await ImageCache.shared.image(for: track.coverURL(thumb: 600)) else { return }
+            guard let image = await ImageCache.shared.image(for: track.cover(600)) else { return }
             guard let self, !Task.isCancelled, self.current?.id == track.id else { return }
             self.artwork = Self.makeArtwork(image)
             self.updateNowPlayingInfo()

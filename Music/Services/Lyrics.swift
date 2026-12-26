@@ -1,7 +1,9 @@
+import AVFoundation
+import CryptoKit
 import Foundation
 import Observation
 
-struct LyricLine: Codable, Hashable, Identifiable, Sendable {
+nonisolated struct LyricLine: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let time: TimeInterval
     let text: String
@@ -25,7 +27,7 @@ struct Lyrics: Codable, Hashable, Sendable {
 
 // MARK: - LRC
 
-enum LRCParser {
+nonisolated enum LRCParser {
     private static let creditMarkers = ["lyrics by", "composed by", "arranged by", "produced by",
                                         "作词", "作曲", "编曲", "制作人", "詞：", "曲：", "词：", "作詞", "編曲"]
 
@@ -62,7 +64,8 @@ enum LRCParser {
 
 // MARK: - Service
 
-/// Lyrics come from the track's own `meta.lrc` first, then LRCLIB. Results (including misses) are cached on disk.
+/// Lyrics come from an .lrc file next to the song or the song's own tags first, then LRCLIB, whose answers
+/// (including misses) are cached on disk.
 @Observable
 final class LyricsService {
     enum State: Equatable {
@@ -73,6 +76,7 @@ final class LyricsService {
 
     private(set) var states: [String: State] = [:]
     private var inFlight: Set<String> = []
+    @ObservationIgnored private let library: Library
 
     private let cacheDir: URL = {
         let caches = URL.cachesDirectory
@@ -81,6 +85,10 @@ final class LyricsService {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
+
+    init(library: Library) {
+        self.library = library
+    }
 
     private struct CacheEntry: Codable {
         let lyrics: Lyrics?
@@ -97,23 +105,18 @@ final class LyricsService {
         inFlight.insert(track.id)
         defer { inFlight.remove(track.id) }
 
-        // 1. Embedded LRC from PocketBase
-        if let lrc = track.embeddedLRC {
-            let lines = LRCParser.parse(lrc)
-            if !lines.isEmpty {
-                states[track.id] = .loaded(Lyrics(lines: lines, source: .library))
-                return
-            }
-        }
+        // The song is still on its way from iCloud. This is called again once its title is certain.
+        guard library.hasRead(track) else { return }
 
-        // Instrumental collections never have lyrics — skip the network.
-        guard track.type == .song else {
-            states[track.id] = .unavailable
+        // 1. The user's own
+        if let file = library.file(for: track), let url = library.url(for: file),
+           let lines = await Self.ownLyrics(url, isLocal: library.isLocal(file)) {
+            states[track.id] = .loaded(Lyrics(lines: lines, source: .library))
             return
         }
 
         // 2. Disk cache (misses are re-tried after a week)
-        let file = cacheDir.appending(path: "\(track.id).json")
+        let file = cacheDir.appending(path: Self.cacheName(track))
         if let data = try? Data(contentsOf: file),
            let entry = try? JSONDecoder().decode(CacheEntry.self, from: data),
            entry.lyrics != nil || entry.fetchedAt.timeIntervalSinceNow > -7 * 86_400 {
@@ -134,6 +137,24 @@ final class LyricsService {
         case .transientError:
             states[track.id] = .unavailable   // not cached; will retry next time
         }
+    }
+
+    /// Only lyrics with times count; plain text can't be followed along.
+    @concurrent private static func ownLyrics(_ song: URL, isLocal: Bool) async -> [LyricLine]? {
+        let sidecar = song.deletingPathExtension().appendingPathExtension("lrc")
+        if FileManager.default.fileExists(atPath: sidecar.path), (try? await CloudFile.fetch(sidecar)) != nil,
+           let text = try? String(contentsOf: sidecar, encoding: .utf8) {
+            let lines = LRCParser.parse(text)
+            if !lines.isEmpty { return lines }
+        }
+        guard isLocal, let text = try? await AVURLAsset(url: song).load(.lyrics) else { return nil }
+        let lines = LRCParser.parse(text)
+        return lines.isEmpty ? nil : lines
+    }
+
+    /// Track IDs are paths, which can't be file names.
+    private static func cacheName(_ track: Track) -> String {
+        SHA256.hash(data: Data(track.id.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined() + ".json"
     }
 
     private func save(_ entry: CacheEntry, to file: URL) {

@@ -92,7 +92,7 @@ final class Radio {
     }
 
     private func load(from seeds: [Track], count: Int) {
-        let kind = seed?.type ?? .song
+        let folder = seed?.folder
         let isFirst = phase == .loading
         task = Task { [weak self, library] in
             var tracks: [Track] = []
@@ -101,7 +101,7 @@ final class Radio {
                 let songs = try await Self.recommend(from: seeds)
                 guard let self, !Task.isCancelled else { return }
                 let picked = Self.pick(count, from: songs, heard: self.heard)
-                tracks = await Self.preferLibrary(picked, library.tracks, kind: kind)
+                tracks = await Self.preferLibrary(picked, library.tracks, folder: folder)
             } catch {
                 message = "Couldn’t reach YouTube Music. \(error.localizedDescription)"
             }
@@ -144,8 +144,8 @@ final class Radio {
     @concurrent private static func station(for track: Track) async throws -> [YouTubeSong] {
         let youtube = YouTubeMusic.shared
         let chinese = YouTubeMusic.hasCJK(track.title + track.artist)
-        if let remote = track.remote {
-            return try await youtube.station(for: remote.videoID, chinese: chinese)
+        if let videoID = track.videoID {
+            return try await youtube.station(for: videoID, chinese: chinese)
         }
         guard let song = try await youtube.find(title: track.title, artist: track.artist) else { return [] }
         return try await youtube.station(for: song.videoID, chinese: chinese)
@@ -169,12 +169,14 @@ final class Radio {
     }
 
     /// Swaps in the library's own track wherever it has the song.
-    @concurrent private static func preferLibrary(_ songs: [YouTubeSong], _ library: [Track], kind: TrackKind) async -> [Track] {
+    @concurrent private static func preferLibrary(_ songs: [YouTubeSong], _ library: [Track], folder: Location?) async -> [Track] {
         let byTitle = Dictionary(grouping: library) { SongMatcher.title($0.title) }
         return songs.map { song in
-            byTitle[SongMatcher.title(song.title)]?.first {
-                SongMatcher.sameArtist($0.artist, $0.seconds, song.artist, song.duration)
-            } ?? Track(song, kind: kind)
+            library.first { $0.videoID == song.videoID }
+                ?? byTitle[SongMatcher.title(song.title)]?.first {
+                    SongMatcher.sameArtist($0.artist, $0.seconds, song.artist, song.duration)
+                }
+                ?? Track(song, folder: folder)
         }
     }
 }

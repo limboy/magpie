@@ -1,15 +1,21 @@
 import SwiftUI
 
+extension Color {
+    /// Marks what's playing and what can be pressed.
+    static let highlight = Color(red: 1.00, green: 0.48, blue: 0.35)   // #FF7A59
+    static let subdued = Color(white: 0.64)
+}
+
 /// Square cover art that never changes layout while loading.
 struct Artwork: View {
-    let url: URL?
+    let cover: Cover?
     var cornerRadius: CGFloat = 8
     @State private var image: UIImage?
 
-    init(url: URL?, cornerRadius: CGFloat = 8) {
-        self.url = url
+    init(_ cover: Cover?, cornerRadius: CGFloat = 8) {
+        self.cover = cover
         self.cornerRadius = cornerRadius
-        _image = State(initialValue: ImageCache.shared.cached(url))
+        _image = State(initialValue: ImageCache.shared.cached(cover))
     }
 
     var body: some View {
@@ -32,9 +38,9 @@ struct Artwork: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
             }
-            .task(id: url) {
-                if let hit = ImageCache.shared.cached(url) { image = hit; return }
-                let loaded = await ImageCache.shared.image(for: url)
+            .task(id: cover) {
+                if let hit = ImageCache.shared.cached(cover) { image = hit; return }
+                let loaded = await ImageCache.shared.image(for: cover)
                 withAnimation(.easeOut(duration: 0.25)) { image = loaded }
             }
             .accessibilityHidden(true)

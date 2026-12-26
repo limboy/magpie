@@ -10,7 +10,7 @@ struct MiniPlayer: View {
             HStack(spacing: 4) {
                 Button(action: open) {
                     HStack(spacing: 12) {
-                        Artwork(url: track.coverURL(thumb: 100), cornerRadius: 10)
+                        Artwork(track.cover(150), cornerRadius: 10)
                             .frame(width: 44, height: 44)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(track.title)
@@ -56,7 +56,7 @@ struct MiniPlayer: View {
             .overlay(alignment: .bottom) {
                 GeometryReader { geo in
                     Capsule()
-                        .fill(track.type.accent)
+                        .fill(Color.highlight)
                         .frame(width: geo.size.width * player.progress, height: 2)
                         .animation(.linear(duration: 0.25), value: player.progress)
                 }

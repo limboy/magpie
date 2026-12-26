@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct MusicApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var library: Library
-    @State private var lyrics = LyricsService()
+    @State private var lyrics: LyricsService
     @State private var downloads: Downloads
     @State private var connectivity: Connectivity
     @State private var player: Player
@@ -23,10 +23,11 @@ struct MusicApp: App {
 
     init() {
         let library = Library()
-        let downloads = Downloads()
+        let downloads = Downloads(library: library)
         let connectivity = Connectivity()
-        let player = Player(downloads: downloads, connectivity: connectivity)
+        let player = Player(library: library, downloads: downloads, connectivity: connectivity)
         _library = State(initialValue: library)
+        _lyrics = State(initialValue: LyricsService(library: library))
         _downloads = State(initialValue: downloads)
         _connectivity = State(initialValue: connectivity)
         _player = State(initialValue: player)
@@ -52,6 +53,7 @@ struct RootView: View {
     @Environment(Library.self) private var library
     @Environment(Player.self) private var player
     @Environment(Downloads.self) private var downloads
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showPlayer = false
     @Namespace private var transition
 
@@ -72,18 +74,20 @@ struct RootView: View {
                 NowPlayingView()
                     .navigationTransition(.zoom(sourceID: "nowPlaying", in: transition))
             }
-            .task {
-                await library.sync()
-                // Only prune after a successful sync, so a network error never deletes downloads.
-                if library.syncState == .idle, library.hasSyncedTracks {
-                    downloads.prune(keeping: Set(library.tracks.map(\.id)))
-                    // Backfill artwork for downloads made before covers were kept on disk.
-                    let urls = library.tracks
-                        .filter(downloads.isDownloaded)
-                        .flatMap(\.artworkURLs)
-                        .filter { !ImageCache.shared.hasOnDisk($0) }
-                    await ImageCache.shared.prefetch(urls)
-                }
+            // Also runs at launch. Music may have been added on another device since the last look.
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await refresh()
             }
+            .onChange(of: library.roots.map(\.id)) {
+                Task { await refresh() }
+            }
+    }
+
+    private func refresh() async {
+        await library.refresh()
+        downloads.followRequests()
+        downloads.resumeSaves()
+        if !library.tracks.isEmpty { await Legacy.removeServerFiles() }
     }
 }
