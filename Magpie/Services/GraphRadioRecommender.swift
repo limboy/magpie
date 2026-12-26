@@ -242,16 +242,27 @@ actor GraphRadioRecommender: RadioRecommender {
     }
 
     private func resolveArtist(for seed: Track) async -> DeezerArtist? {
-        let artistName = TrackMatcher.artistParts(seed.artist).first ?? seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !artistName.isEmpty {
-            let cacheKey = TrackMatcher.normalizeArtist(artistName)
+        // Try the full artist credit first so bands like "AC/DC" or "Earth, Wind & Fire"
+        // aren't split before lookup; only split multi-artist strings if the full lookup misses.
+        let fullArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryPart = TrackMatcher.artistParts(seed.artist).first ?? ""
+        var queries: [String] = []
+        if !fullArtist.isEmpty { queries.append(fullArtist) }
+        if !primaryPart.isEmpty, primaryPart.caseInsensitiveCompare(fullArtist) != .orderedSame {
+            queries.append(primaryPart)
+        }
+
+        for query in queries {
+            let cacheKey = TrackMatcher.normalizeArtist(query)
             if let cached = artistCache[cacheKey] { return cached }
-            if let found = try? await searchArtist(query: artistName) {
+            if let found = try? await searchArtist(query: query) {
                 artistCache[cacheKey] = found
                 return found
             }
         }
-        let titleQuery = [artistName, seed.title].filter { !$0.isEmpty }.joined(separator: " ")
+        let titleQuery = [fullArtist.isEmpty ? primaryPart : fullArtist, seed.title]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         guard !titleQuery.isEmpty,
               let track = try? await searchTrack(query: titleQuery),
               let artist = track.artist else {

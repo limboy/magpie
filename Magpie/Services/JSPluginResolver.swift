@@ -118,6 +118,10 @@ nonisolated final class JSPluginResolver: TrackResolver, @unchecked Sendable {
             } ?? [:]
             let pageURL = (item["pageUrl"] as? String ?? item["externalPageURL"] as? String)
                 .flatMap(URL.init(string:))
+                .flatMap { url -> URL? in
+                    guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+                    return url
+                }
             let isPreview = item["isPreview"] as? Bool ?? false
 
             matches.append(ResolverMatch(
@@ -178,7 +182,8 @@ nonisolated final class JSPluginResolver: TrackResolver, @unchecked Sendable {
             url: url,
             headers: headers,
             contentType: contentType,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            isPreview: dict["isPreview"] as? Bool ?? false
         )
     }
 

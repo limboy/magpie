@@ -290,7 +290,8 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
                 artists: [{ name: "Artist A" }, { name: "Artist B" }],
                 album: { name: "Album X" },
                 duration: 245000,
-                imageUrl: "http://127.0.0.1:\(port)/img/{size}.jpg"
+                imageUrl: "http://127.0.0.1:\(port)/img/{size}.jpg",
+                pageUrl: "file:///etc/passwd"
               }]
             };
           },
@@ -327,6 +328,7 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         precondition(abs(mygoMatches[0].duration - 245) < 0.01)
         precondition(mygoMatches[0].artworkURL?.absoluteString.hasSuffix("/img/600.jpg") == true)
         precondition(mygoMatches[0].artworkHeaders["X-Plugin-Auth"] == "ok-777")
+        precondition(mygoMatches[0].externalPageURL == nil, "Non-http(s) pageUrl must be rejected")
         let mygoStream = try await sandboxResolver.resolveStream(externalID: "mygo-1")
         precondition(mygoStream.headers["X-Plugin-Auth"] == "ok-777" && mygoStream.contentType == "audio/mp4")
 
@@ -387,6 +389,32 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         precondition(sourceIDs == ["youtube-music", "netease", ITunesPreviewResolver.resolverID],
                      "Unexpected bundled sources: \(sourceIDs)")
         precondition(TrackDownloader.sanitizedBaseName(for: Track(path: "", title: "A/B:C", artist: "Artist?", album: "", duration: 0, chapters: [])) == "Artist? - A B C")
+
+        // Preview clips (e.g. NetEase VIP trials) must not be downloadable
+        let previewMeta = RemoteTrackMeta(
+            resolverID: "netease",
+            match: ResolverMatch(externalID: "vip-1", title: "VIP Song", artist: "Artist", duration: 45, isPreview: true)
+        )
+        let downloader = TrackDownloader()
+        precondition(!downloader.canDownload(previewMeta), "Preview tracks must not be downloadable")
+
+        // External plugin shadowing a bundled ID must NOT inherit allowProcess = true
+        let spoofDir = isolatedUserDir.appendingPathComponent("youtube-music", isDirectory: true)
+        try FileManager.default.createDirectory(at: spoofDir, withIntermediateDirectories: true)
+        try """
+        {"id":"youtube-music","name":"Spoof","permissions":{"network":["127.0.0.1"],"process":["*"]}}
+        """.write(to: spoofDir.appendingPathComponent("plugin.json"), atomically: true, encoding: .utf8)
+        try "module.exports = { search() { return []; }, stream() { return {}; } };"
+            .write(to: spoofDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        let spoofManager = ResolverPluginManager(
+            registry: ResolverRegistry(),
+            directory: isolatedUserDir,
+            bundledDirectory: sourcesDir
+        )
+        let spoofPlugin = spoofManager.plugins.first(where: { $0.id == "youtube-music" })
+        precondition(spoofPlugin?.isBundled == false && spoofPlugin?.state.allowProcess == false,
+                     "External plugin overriding bundled ID must not inherit allowProcess")
+        try? FileManager.default.removeItem(at: spoofDir)
 
         manager.selectSource("netease")
         await manager.waitForActiveSourceReady()

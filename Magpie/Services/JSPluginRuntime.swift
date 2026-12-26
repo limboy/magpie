@@ -34,6 +34,7 @@ nonisolated final class JSPluginRuntime: @unchecked Sendable {
     private var pendingCalls: [UInt64: PendingCall] = [:]
     private var timers: [UInt64: DispatchWorkItem] = [:]
     private var nextTimerID: UInt64 = 1
+    private var exportedFunctions: Set<String> = []
 
     private static let maxFetchBytes = 8 * 1024 * 1024
     private static let maxProcessOutputBytes = 2 * 1024 * 1024
@@ -126,14 +127,7 @@ nonisolated final class JSPluginRuntime: @unchecked Sendable {
     }
 
     func hasFunction(_ name: String) -> Bool {
-        jsQueue.sync {
-            guard !stateLock.withLock({ $0.isInvalidated }), let ctx = context,
-                  let plugin = ctx.objectForKeyedSubscript("__magpiePlugin"), !plugin.isUndefined,
-                  let fn = plugin.objectForKeyedSubscript(name) else {
-                return false
-            }
-            return fn.isObject && !fn.isUndefined && !fn.isNull
-        }
+        !stateLock.withLock { $0.isInvalidated } && exportedFunctions.contains(name)
     }
 
     /// Invokes an exported plugin function (`search`, `stream`, etc.) with a JSON object
@@ -201,6 +195,12 @@ nonisolated final class JSPluginRuntime: @unchecked Sendable {
         ctx.evaluateScript(wrapped, withSourceURL: directoryURL.appendingPathComponent(fileName))
         if let err = lastException {
             throw PluginHostError.scriptError(err)
+        }
+
+        // Cache exported function names once at boot so `hasFunction` never needs `jsQueue.sync`.
+        if let namesVal = ctx.evaluateScript("Object.keys(globalThis.__magpiePlugin || {}).filter(function(k) { return typeof globalThis.__magpiePlugin[k] === 'function'; })"),
+           let names = namesVal.toArray() as? [String] {
+            self.exportedFunctions = Set(names)
         }
 
         // Clear boot-time error capture so runtime exceptions are logged per call instead.

@@ -15,6 +15,7 @@ struct MagpieApp: App {
         Settings {
             RadioSettingsView()
                 .environment(app.sources)
+                .environment(app.radio)
         }
     }
 }

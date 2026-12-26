@@ -152,6 +152,7 @@ export async function stream(params) {
     url: String(item.url),
     type: streamType,
     expiresIn: 900,
+    isPreview: !!(item.freeTrialInfo && (item.freeTrialInfo.end > 0 || item.freeTrialInfo.start >= 0)),
     headers: {
       "Referer": "https://music.163.com/"
     }

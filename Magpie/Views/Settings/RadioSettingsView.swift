@@ -5,6 +5,7 @@ import SwiftUI
 /// and configuring source-specific options.
 struct RadioSettingsView: View {
     @Environment(ResolverPluginManager.self) private var sources
+    @Environment(RadioCoordinator.self) private var radio
     @State private var isChecking = false
     @State private var checkResult: (ok: Bool, message: String)?
 
@@ -81,7 +82,9 @@ struct RadioSettingsView: View {
 
     private func sourceRow(_ source: MusicSource, isSelected: Bool) -> some View {
         Button {
-            sources.selectSource(source.id)
+            guard !isSelected else { return }
+            // Restarts running or failed radio sessions with the new source; otherwise just selects it.
+            radio.switchSource(source.id)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: source.symbol)

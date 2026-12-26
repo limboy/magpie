@@ -58,6 +58,9 @@ final class RadioCoordinator {
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var consecutiveEmptyRefills = 0
     @ObservationIgnored private var awaitingRefillAutoplay = false
+    /// Whether the player's queue is radio's, rather than the one to go back to.
+    @ObservationIgnored private var radioOwnsQueue = false
+    @ObservationIgnored private var localIndex: (revision: Int, resolver: LocalLibraryResolver)?
 
     private static let initialBatchSize = 14
     private static let refillBatchSize = 10
@@ -77,12 +80,19 @@ final class RadioCoordinator {
         self.recommender = recommender
 
         player.onQueueAdvanced = { [weak self] in
-            self?.awaitingRefillAutoplay = false
-            self?.recordCurrentInHistory()
-            self?.refillIfNeeded()
+            guard let self else { return }
+            if case .failed = self.phase {
+                self.phase = .inactive
+            }
+            self.awaitingRefillAutoplay = false
+            self.recordCurrentInHistory()
+            self.refillIfNeeded()
         }
-        player.onQueueExhausted = { [weak self] in
-            self?.handleQueueExhausted()
+        player.onQueueExhausted = { [weak self] autoplay in
+            self?.handleQueueExhausted(autoplay: autoplay)
+        }
+        player.waitsAtQueueEnd = { [weak self] in
+            self?.phase == .active || self?.phase == .refilling
         }
         player.onLocalPlayStarted = { [weak self] in
             self?.stop(restoreLocalQueue: false)
@@ -134,7 +144,8 @@ final class RadioCoordinator {
             return
         }
 
-        if !isActive {
+        // Restarting after a failure or a source change keeps the queue saved the first time.
+        if !radioOwnsQueue {
             let snapshot = player.localQueueSnapshot
             savedLocalQueue = snapshot.list.isEmpty ? nil : snapshot
         }
@@ -152,7 +163,6 @@ final class RadioCoordinator {
         profile = nil
         phase = .analyzing(seedCount: validSeeds.count)
 
-        let localResolver = LocalLibraryResolver(tracks: Array(library.tracks.values))
         let recommender = self.recommender
         let registry = player.resolvers
 
@@ -162,6 +172,7 @@ final class RadioCoordinator {
                 if let sources = self.sources {
                     await sources.waitForActiveSourceReady()
                 }
+                let localResolver = await self.localResolver()
                 guard !Task.isCancelled, self.sessionID == currentSession else { return }
 
                 // 1. Try native recommendations directly from the selected music source first
@@ -205,6 +216,8 @@ final class RadioCoordinator {
                 guard !Task.isCancelled, self.sessionID == currentSession else { return }
                 if started {
                     self.phase = .active
+                    // Songs may have been skipped while the batch was still loading.
+                    self.refillIfNeeded()
                 } else {
                     self.phase = .failed("No playable matches found")
                 }
@@ -227,7 +240,6 @@ final class RadioCoordinator {
 
         let currentSession = sessionID
         phase = .refilling
-        let localResolver = LocalLibraryResolver(tracks: Array(library.tracks.values))
         let seedsSnapshot = seeds
         let refillSeeds = Array((playedHistory.suffix(2).reversed() + seedsSnapshot).prefix(3))
         let recommender = self.recommender
@@ -240,6 +252,7 @@ final class RadioCoordinator {
                 if let sources = self.sources {
                     await sources.waitForActiveSourceReady()
                 }
+                let localResolver = await self.localResolver()
                 guard !Task.isCancelled, self.sessionID == currentSession else { return }
 
                 let nativeAdded = await self.tryNativeSourceRecommendations(
@@ -315,6 +328,7 @@ final class RadioCoordinator {
         externalHitCount = 0
         consecutiveEmptyRefills = 0
         awaitingRefillAutoplay = false
+        radioOwnsQueue = false
 
         if restoreLocalQueue && wasRunning {
             let fallbackList = library.playable(library.paths(for: library.listSelection))
@@ -323,11 +337,70 @@ final class RadioCoordinator {
         }
     }
 
-    private func handleQueueExhausted() {
+    private func handleQueueExhausted(autoplay: Bool) {
         guard isActive else { return }
-        awaitingRefillAutoplay = true
+        if autoplay { awaitingRefillAutoplay = true }
+        // Nothing is left to play, so try again even if earlier refills failed.
+        consecutiveEmptyRefills = 0
         if phase == .active {
             refillIfNeeded()
+        }
+    }
+
+    /// Hands radio's first tracks to the player, after the current song if that's kept.
+    private func startRadioQueue(_ ids: [String], remoteMetas: [RemoteTrackMeta], keepCurrentPlaying: Bool) {
+        radioOwnsQueue = true
+        if keepCurrentPlaying {
+            player.setRadioQueueAfterCurrent(ids, remoteMetas: remoteMetas)
+        } else {
+            player.playRadioQueue(ids, remoteMetas: remoteMetas)
+        }
+        playAwaitedTrack(in: ids)
+    }
+
+    private func appendToRadioQueue(_ ids: [String], remoteMetas: [RemoteTrackMeta]) {
+        player.appendToRadioQueue(ids, remoteMetas: remoteMetas)
+        playAwaitedTrack(in: ids)
+    }
+
+    /// Carries on with the first new track if the queue ran out while waiting for it.
+    private func playAwaitedTrack(in ids: [String]) {
+        guard awaitingRefillAutoplay, let next = ids.first(where: { $0 != player.currentPath }) else { return }
+        awaitingRefillAutoplay = false
+        // Play may have been pressed on the finished song in the meantime.
+        if !player.isPlaying { player.playFromQueue(next) }
+    }
+
+    // MARK: Local Library Matching
+
+    /// The library's index, rebuilt off the main actor when its tracks change.
+    private func localResolver() async -> LocalLibraryResolver {
+        let revision = library.tracksRevision
+        if let localIndex, localIndex.revision == revision { return localIndex.resolver }
+        let resolver = await Self.buildLocalResolver(library.tracks)
+        localIndex = (revision, resolver)
+        return resolver
+    }
+
+    @concurrent private static func buildLocalResolver(_ tracks: [String: Track]) async -> LocalLibraryResolver {
+        LocalLibraryResolver(tracks: Array(tracks.values))
+    }
+
+    /// The library file for each match, where there is one.
+    @concurrent private static func localPaths(
+        for matches: [ResolverMatch],
+        in resolver: LocalLibraryResolver
+    ) async -> [String?] {
+        matches.map { match in
+            let candidate = TrackCandidate(
+                title: match.title,
+                artist: match.artist,
+                album: match.album,
+                duration: match.duration
+            )
+            guard let path = resolver.match(candidate)?.path,
+                  FileManager.default.fileExists(atPath: ChapterID.file(path)) else { return nil }
+            return path
         }
     }
 
@@ -365,26 +438,20 @@ final class RadioCoordinator {
         guard !diversified.isEmpty else { return false }
 
         let preferLocal = sources?.preferLocalLibrary ?? true
+        let localPaths = preferLocal ? await Self.localPaths(for: diversified, in: localResolver) : []
+        guard !Task.isCancelled, sessionID == session else { return false }
+
         var existingQueueIDs: Set<String> = startPlayback ? [] : Set(player.queue)
         var idsToEnqueue: [String] = []
         var remoteMetas: [RemoteTrackMeta] = []
 
-        for match in diversified {
+        for (index, match) in diversified.enumerated() {
             let key = TrackMatcher.dedupeKey(title: match.title, artist: match.artist)
             seenKeys.insert(key)
 
-            let candidate = TrackCandidate(
-                title: match.title,
-                artist: match.artist,
-                album: match.album,
-                duration: match.duration
-            )
-            if preferLocal,
-               let local = localResolver.match(candidate),
-               FileManager.default.fileExists(atPath: ChapterID.file(local.path)),
-               existingQueueIDs.insert(local.path).inserted {
+            if preferLocal, let path = localPaths[index], existingQueueIDs.insert(path).inserted {
                 localHitCount += 1
-                idsToEnqueue.append(local.path)
+                idsToEnqueue.append(path)
             } else {
                 let meta = RemoteTrackMeta(resolverID: resolver.id, match: match)
                 if existingQueueIDs.insert(meta.id).inserted {
@@ -397,17 +464,9 @@ final class RadioCoordinator {
 
         guard !idsToEnqueue.isEmpty else { return false }
         if startPlayback {
-            if keepCurrentPlaying {
-                player.setRadioQueueAfterCurrent(idsToEnqueue, remoteMetas: remoteMetas)
-            } else {
-                player.playRadioQueue(idsToEnqueue, remoteMetas: remoteMetas)
-            }
+            startRadioQueue(idsToEnqueue, remoteMetas: remoteMetas, keepCurrentPlaying: keepCurrentPlaying)
         } else {
-            player.appendToRadioQueue(idsToEnqueue, remoteMetas: remoteMetas)
-            if awaitingRefillAutoplay, let first = idsToEnqueue.first {
-                awaitingRefillAutoplay = false
-                player.playFromQueue(first)
-            }
+            appendToRadioQueue(idsToEnqueue, remoteMetas: remoteMetas)
         }
         return true
     }
@@ -556,46 +615,20 @@ final class RadioCoordinator {
                     return
                 }
                 if let entry = result {
-                    switch entry {
-                    case .local(let path):
-                        if seenResolvedIDs.insert(path).inserted {
-                            localHitCount += 1
-                            addedAny = true
-                            if !hasStarted {
-                                hasStarted = true
-                                if keepCurrentPlaying {
-                                    player.setRadioQueueAfterCurrent([path])
-                                } else {
-                                    player.playRadioQueue([path])
-                                }
-                                phase = .active
-                            } else {
-                                player.appendToRadioQueue([path])
-                                if awaitingRefillAutoplay {
-                                    awaitingRefillAutoplay = false
-                                    player.playFromQueue(path)
-                                }
-                            }
-                        }
-                    case .remote(let meta):
-                        if seenResolvedIDs.insert(meta.id).inserted {
-                            externalHitCount += 1
-                            addedAny = true
-                            if !hasStarted {
-                                hasStarted = true
-                                if keepCurrentPlaying {
-                                    player.setRadioQueueAfterCurrent([meta.id], remoteMetas: [meta])
-                                } else {
-                                    player.playRadioQueue([meta.id], remoteMetas: [meta])
-                                }
-                                phase = .active
-                            } else {
-                                player.appendToRadioQueue([meta.id], remoteMetas: [meta])
-                                if awaitingRefillAutoplay {
-                                    awaitingRefillAutoplay = false
-                                    player.playFromQueue(meta.id)
-                                }
-                            }
+                    let (id, metas): (String, [RemoteTrackMeta]) = switch entry {
+                    case .local(let path): (path, [])
+                    case .remote(let meta): (meta.id, [meta])
+                    }
+                    if seenResolvedIDs.insert(id).inserted {
+                        if metas.isEmpty { localHitCount += 1 } else { externalHitCount += 1 }
+                        addedAny = true
+                        if hasStarted {
+                            appendToRadioQueue([id], remoteMetas: metas)
+                        } else {
+                            hasStarted = true
+                            startRadioQueue([id], remoteMetas: metas, keepCurrentPlaying: keepCurrentPlaying)
+                            // Not active until the whole batch is in: a refill would cancel the rest.
+                            phase = .refilling
                         }
                     }
                 }

@@ -85,17 +85,20 @@ nonisolated struct ResolvedStream: Hashable, Sendable {
     let headers: [String: String]
     let contentType: String?
     let expiresAt: Date?
+    let isPreview: Bool
 
     init(
         url: URL,
         headers: [String: String] = [:],
         contentType: String? = nil,
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        isPreview: Bool = false
     ) {
         self.url = url
         self.headers = headers
         self.contentType = contentType
         self.expiresAt = expiresAt
+        self.isPreview = isPreview
     }
 
     func isExpired(at date: Date = Date(), leeway: TimeInterval = 15) -> Bool {

@@ -36,13 +36,20 @@ final class LibraryStore {
             scheduleSave()
         }
     }
-    private(set) var tracks: [String: Track] = [:] { didSet { revision &+= 1 } }
+    private(set) var tracks: [String: Track] = [:] {
+        didSet {
+            revision &+= 1
+            tracksRevision &+= 1
+        }
+    }
     /// In-memory remote tracks for transient sessions (never persisted).
     let remote = EphemeralTrackStore()
     private(set) var isLoadingMetadata = false
     /// Bumped whenever what the song list shows from the library (collections,
     /// tracks, favorites, play counts) changes, so it can cache its rows.
     private(set) var revision = 0
+    /// Bumped only when `tracks` changes, so an index of them outlives plays and favorites.
+    @ObservationIgnored private(set) var tracksRevision = 0
 
     // Written often by the player and never displayed, so not observed.
     @ObservationIgnored var lastTrackPath: String? { didSet { schedulePlaybackSave() } }

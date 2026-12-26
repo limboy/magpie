@@ -25,7 +25,6 @@
         { "value": "", "label": "None" },
         { "value": "safari", "label": "Safari" },
         { "value": "chrome", "label": "Google Chrome" },
-        { "value": "arc", "label": "Arc" },
         { "value": "firefox", "label": "Firefox" },
         { "value": "brave", "label": "Brave" },
         { "value": "edge", "label": "Microsoft Edge" }

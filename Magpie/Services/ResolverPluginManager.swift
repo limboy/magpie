@@ -96,16 +96,19 @@ final class ResolverPluginManager {
         }
 
         var discoveredByID: [String: InstalledPlugin] = [:]
+        var bundledIDs = Set<String>()
 
         // 1. Load built-in sources bundled with the app.
         if let bundledDirectory {
-            for plugin in scanDirectory(bundledDirectory, isBundled: true) {
+            for plugin in scanDirectory(bundledDirectory, isBundled: true, bundledIDs: []) {
+                bundledIDs.insert(plugin.id)
                 discoveredByID[plugin.id] = plugin
             }
         }
 
-        // 2. Load any external user resolvers (silent extensibility; overrides bundled IDs if present).
-        for plugin in scanDirectory(pluginsDirectory, isBundled: false) {
+        // 2. Load any external user resolvers (silent extensibility; overrides bundled IDs if present,
+        //    but never inherits bundled command-execution permissions even from stale state files).
+        for plugin in scanDirectory(pluginsDirectory, isBundled: false, bundledIDs: bundledIDs) {
             discoveredByID[plugin.id] = plugin
         }
 
@@ -141,13 +144,11 @@ final class ResolverPluginManager {
     func setSetting(_ key: String, value: String, for sourceID: String) {
         if let index = plugins.firstIndex(where: { $0.id == sourceID }) {
             plugins[index].state.settings[key] = value
-            savedStates[sourceID] = plugins[index].state
             activeResolvers[sourceID]?.updateState(plugins[index].state)
-        } else {
-            var record = savedStates[sourceID] ?? PluginStateRecord()
-            record.settings[key] = value
-            savedStates[sourceID] = record
         }
+        var record = savedStates[sourceID] ?? PluginStateRecord()
+        record.settings[key] = value
+        savedStates[sourceID] = record
         scheduleSave()
     }
 
@@ -197,7 +198,7 @@ final class ResolverPluginManager {
 
     // MARK: Internals
 
-    private func scanDirectory(_ directory: URL, isBundled: Bool) -> [InstalledPlugin] {
+    private func scanDirectory(_ directory: URL, isBundled: Bool, bundledIDs: Set<String>) -> [InstalledPlugin] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: directory,
@@ -215,18 +216,23 @@ final class ResolverPluginManager {
             let id = manifest.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, id != ITunesPreviewResolver.resolverID else { continue }
 
-            // Bundled first-party sources auto-allow their declared commands; external
-            // user-dropped resolvers default to allowProcess = false.
-            var state = savedStates[id] ?? PluginStateRecord(enabled: true, allowProcess: isBundled)
-            if isBundled {
-                state.allowProcess = true
+            // Bundled first-party sources auto-allow their declared commands in-memory only
+            // (never persisted into `savedStates`), and an external plugin reusing a bundled
+            // ID can never inherit command execution permission even from stale state files.
+            var persisted = savedStates[id] ?? PluginStateRecord(enabled: true, allowProcess: false)
+            if isBundled || bundledIDs.contains(id) {
+                persisted.allowProcess = false
             }
-            savedStates[id] = state
+            savedStates[id] = persisted
+            var effectiveState = persisted
+            if isBundled {
+                effectiveState.allowProcess = true
+            }
             result.append(InstalledPlugin(
                 manifest: manifest,
                 directoryURL: dir,
                 isBundled: isBundled,
-                state: state,
+                state: effectiveState,
                 loadError: nil
             ))
         }
@@ -317,12 +323,10 @@ final class ResolverPluginManager {
     private func persistStorage(_ storage: [String: String], for id: String) {
         if let index = plugins.firstIndex(where: { $0.id == id }) {
             plugins[index].state.storage = storage
-            savedStates[id] = plugins[index].state
-        } else {
-            var record = savedStates[id] ?? PluginStateRecord()
-            record.storage = storage
-            savedStates[id] = record
         }
+        var record = savedStates[id] ?? PluginStateRecord()
+        record.storage = storage
+        savedStates[id] = record
         scheduleSave()
     }
 

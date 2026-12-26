@@ -395,8 +395,8 @@ export async function stream(params) {
     "%(protocol)s\t%(ext)s\t%(url)s"
   ];
 
-  var browser = (host.setting("cookiesFromBrowser") || "").trim();
-  if (browser) {
+  var browser = (host.setting("cookiesFromBrowser") || "").trim().toLowerCase();
+  if (browser && browser !== "arc") {
     args.push("--cookies-from-browser", browser);
   }
   args.push("https://music.youtube.com/watch?v=" + encodeURIComponent(videoId));
@@ -404,7 +404,7 @@ export async function stream(params) {
   var result = await host.spawn("yt-dlp", args);
   if (result.status !== 0) {
     var err = (result.stderr || "").trim();
-    if (/sign in to confirm/i.test(err) || /cookies/i.test(err)) {
+    if (/sign in to confirm/i.test(err)) {
       throw new Error("YouTube requested sign-in. Choose Browser Cookies in Radio Settings.");
     }
     throw new Error(err || "Unable to load YouTube Music audio stream.");

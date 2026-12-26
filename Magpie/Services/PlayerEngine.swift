@@ -100,8 +100,11 @@ final class PlayerEngine {
     @ObservationIgnored private var retriedStreamForCurrent = false
     /// Hooks for an active `RadioCoordinator` to refill, resume after exhaustion, or end its session.
     @ObservationIgnored var onQueueAdvanced: (() -> Void)?
-    @ObservationIgnored var onQueueExhausted: (() -> Void)?
+    /// Called with whether the next track to arrive should start playing.
+    @ObservationIgnored var onQueueExhausted: ((_ autoplay: Bool) -> Void)?
     @ObservationIgnored var onLocalPlayStarted: (() -> Void)?
+    /// Whether radio is adding to the queue, so its end waits for more rather than wrapping round.
+    @ObservationIgnored var waitsAtQueueEnd: (() -> Bool)?
 
     /// Tracks at least this long remember where you left off (audiobooks, podcasts, mixes).
     private static let resumableDuration: TimeInterval = 10 * 60
@@ -232,7 +235,9 @@ final class PlayerEngine {
         let localList = library.playable(list.filter { !RemoteTrackID.isRemote($0) })
         sourceQueue = localList
         let currentLocal = currentPath.flatMap { RemoteTrackID.isRemote($0) ? nil : $0 }
-        rebuildQueue(startingWith: currentLocal ?? anchor)
+        // The current song may be radio's pick from elsewhere in the library.
+        let start = currentLocal.flatMap { localList.contains($0) ? $0 : nil } ?? anchor
+        rebuildQueue(startingWith: start)
         if let currentLocal, queue.contains(currentLocal) {
             queuePath = currentLocal
         } else if let anchor, let idx = queue.firstIndex(of: anchor), idx + 1 < queue.count {
@@ -267,14 +272,19 @@ final class PlayerEngine {
             if let first = queue.first ?? list.first { play(first, in: list) }
             return
         }
-        if RemoteTrackID.isRemote(path), playingItem == nil {
+        if RemoteTrackID.isRemote(path) {
             if loadState == .resolving {
                 isPlaying = true
                 updateNowPlayingTime()
-            } else {
-                load(path, autoplay: true)
+                return
             }
-            return
+            // A failed item never plays again, so it needs a new one.
+            var needsReload = playingItem == nil || playingItem?.status == .failed
+            if case .failed = loadState { needsReload = true }
+            if needsReload {
+                load(path, autoplay: true, startAt: currentTime)
+                return
+            }
         }
         player.play()
         isPlaying = true
@@ -340,7 +350,7 @@ final class PlayerEngine {
     var queueAhead: [String] {
         guard let index = queuePath.flatMap(queue.firstIndex(of:)) else { return queue }
         var ahead = Array(queue[(index + 1)...])
-        if repeatMode == .all { ahead += queue[...index] }
+        if repeatMode == .all, waitsAtQueueEnd?() != true { ahead += queue[...index] }
         return ahead
     }
 
@@ -493,10 +503,20 @@ final class PlayerEngine {
         // Back from a song out of Up Next returns to the queue's place.
         var target = step < 0 && current != queuePath && index >= 0 ? index : index + step
         if target >= queue.count {
-            guard repeatMode == .all || !automatic else {
-                // End of the queue: stop on the last track, rewound, and notify radio if active.
-                load(current, autoplay: false)
-                onQueueExhausted?()
+            let waits = waitsAtQueueEnd?() ?? false
+            if waits, !automatic, !isPlaying {
+                onQueueExhausted?(false)
+                return
+            }
+            guard !waits, repeatMode == .all || !automatic else {
+                // End of the queue: rewind local tracks cheaply, or pause remote
+                // tracks without re-resolving the skipped stream while waiting for refill.
+                if waits, RemoteTrackID.isRemote(current) {
+                    stopCurrentForRefill()
+                } else {
+                    load(current, autoplay: false)
+                }
+                onQueueExhausted?(true)
                 return
             }
             target = 0
@@ -514,6 +534,7 @@ final class PlayerEngine {
         preloadTask?.cancel()
         preloadTask = nil
         loadGeneration &+= 1
+        isSeeking = false
         preloadedRemoteForPath = nil
         retriedStreamForCurrent = false
 
@@ -534,7 +555,7 @@ final class PlayerEngine {
             trackDidStart()
             let generation = loadGeneration
             loadTask = Task { [weak self] in
-                await self?.loadRemote(path, generation: generation, autoplay: autoplay, forceRefresh: false)
+                await self?.loadRemote(path, generation: generation, startAt: startAt ?? 0, forceRefresh: false)
             }
             return
         }
@@ -544,9 +565,7 @@ final class PlayerEngine {
         player.insert(item, after: nil)
         playingItem = item
         let begin = fileOffset + (startAt ?? 0)
-        if begin > 0 {
-            player.seek(to: CMTime(seconds: begin, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        }
+        if begin > 0 { startCurrentItem(at: begin) }
         // The player keeps its rate when its queue runs out, and would start
         // a newly inserted item by itself.
         if autoplay { player.play() } else { player.pause() }
@@ -555,7 +574,7 @@ final class PlayerEngine {
         trackDidStart()
     }
 
-    private func loadRemote(_ path: String, generation: UInt64, autoplay: Bool, forceRefresh: Bool) async {
+    private func loadRemote(_ path: String, generation: UInt64, startAt: TimeInterval, forceRefresh: Bool) async {
         guard let meta = library.remoteMeta(for: path) else {
             guard generation == loadGeneration, currentPath == path else { return }
             handlePlaybackFailure(reason: "Track unavailable", allowStreamRetry: false)
@@ -572,9 +591,12 @@ final class PlayerEngine {
             upcoming = nil
             player.insert(item, after: nil)
             playingItem = item
-            // Respect a pause issued while the stream was still resolving.
-            let shouldPlay = autoplay && isPlaying
-            if shouldPlay {
+            if startAt > 0 {
+                currentTime = startAt
+                startCurrentItem(at: startAt)
+            }
+            // Play or Pause may have been pressed while the stream was still resolving.
+            if isPlaying {
                 loadState = .buffering
                 player.play()
             } else {
@@ -588,6 +610,42 @@ final class PlayerEngine {
         } catch {
             guard !Task.isCancelled, generation == loadGeneration, currentPath == path else { return }
             handlePlaybackFailure(reason: error.localizedDescription, allowStreamRetry: false)
+        }
+    }
+
+    /// Pauses and clears a finished/skipped remote item without re-resolving its URL.
+    private func stopCurrentForRefill() {
+        loadTask?.cancel()
+        loadTask = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        loadGeneration &+= 1
+        isSeeking = false
+        preloadedRemoteForPath = nil
+        player.pause()
+        player.removeAllItems()
+        playingItem = nil
+        upcoming = nil
+        isPlaying = false
+        loadState = .idle
+        currentTime = 0
+        updateNowPlayingTime()
+    }
+
+    /// Moves a just-inserted item to where it starts, guarding `tick()` against a transient 0:00 read.
+    private func startCurrentItem(at seconds: TimeInterval) {
+        let generation = loadGeneration
+        isSeeking = true
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.loadGeneration == generation else { return }
+                self.isSeeking = false
+                self.updateNowPlayingTime()
+            }
         }
     }
 
@@ -702,7 +760,10 @@ final class PlayerEngine {
 
     private func tick(_ seconds: TimeInterval) {
         // Between the player moving on and us hearing about it, times belong to the next track.
-        guard player.currentItem === playingItem else { return }
+        // With no item yet (a stream still resolving), there's no time to report.
+        guard let playingItem, player.currentItem === playingItem else { return }
+        // A stream starting partway through reads as 0 until it's ready.
+        if isCurrentTrackRemote, playingItem.status != .readyToPlay { return }
         // Played on into the next chapter.
         if let upcoming, upcoming.item === playingItem, !isSeeking, seconds.isFinite,
            let chapter = currentPath.flatMap(library.chapter), seconds >= chapter.end {
@@ -710,7 +771,7 @@ final class PlayerEngine {
         }
         if !isSeeking, seconds.isFinite { currentTime = max(0, seconds - fileOffset) }
         // A chapter's length comes from the book, not the item.
-        if currentPath.flatMap(library.chapter) == nil, let itemDuration = playingItem?.duration.seconds, itemDuration.isFinite, itemDuration > 0,
+        if currentPath.flatMap(library.chapter) == nil, case let itemDuration = playingItem.duration.seconds, itemDuration.isFinite, itemDuration > 0,
            abs(itemDuration - duration) > 0.5 {
             duration = itemDuration
             updateNowPlaying()
@@ -791,9 +852,11 @@ final class PlayerEngine {
             retriedStreamForCurrent = true
             loadState = .resolving
             let generation = loadGeneration
+            // Carry on from where the stream broke off.
+            let startAt = currentTime
             loadTask?.cancel()
             loadTask = Task { [weak self] in
-                await self?.loadRemote(path, generation: generation, autoplay: self?.isPlaying ?? false, forceRefresh: true)
+                await self?.loadRemote(path, generation: generation, startAt: startAt, forceRefresh: true)
             }
             return
         }

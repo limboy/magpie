@@ -202,8 +202,8 @@ struct NowPlayingLCD: View {
             .help(
                 canDownload
                     ? (folderName.map { "Download to \"\($0)\"" } ?? "Download to Current Folder")
-                    : (library.remoteMeta(for: remoteID)?.resolverID == ITunesPreviewResolver.resolverID
-                        ? "30s previews cannot be downloaded"
+                    : ((library.remoteMeta(for: remoteID)?.isPreview == true || library.remoteMeta(for: remoteID)?.resolverID == ITunesPreviewResolver.resolverID)
+                        ? "Preview clips cannot be downloaded"
                         : "Select a folder or collection to download")
             )
         }
