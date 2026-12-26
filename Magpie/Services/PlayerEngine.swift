@@ -220,6 +220,31 @@ final class PlayerEngine {
         pruneRemoteStore()
     }
 
+    /// Snapshot of the current local (non-remote) queue, used to restore the playlist when leaving radio mode.
+    var localQueueSnapshot: (list: [String], anchor: String?) {
+        let localList = sourceQueue.filter { !RemoteTrackID.isRemote($0) }
+        let localAnchor = queuePath.flatMap { RemoteTrackID.isRemote($0) ? nil : $0 }
+        return (localList, localAnchor)
+    }
+
+    /// Replaces any remaining radio tracks in the queue with a local playlist and updates preloading.
+    func exitRadioQueue(restoring list: [String], anchor: String?) {
+        let localList = library.playable(list.filter { !RemoteTrackID.isRemote($0) })
+        sourceQueue = localList
+        let currentLocal = currentPath.flatMap { RemoteTrackID.isRemote($0) ? nil : $0 }
+        rebuildQueue(startingWith: currentLocal ?? anchor)
+        if let currentLocal, queue.contains(currentLocal) {
+            queuePath = currentLocal
+        } else if let anchor, let idx = queue.firstIndex(of: anchor), idx + 1 < queue.count {
+            queuePath = anchor
+        } else {
+            queuePath = nil
+        }
+        preloadedRemoteForPath = nil
+        preloadNext()
+        pruneRemoteStore()
+    }
+
     /// Appends newly resolved radio tracks to the end of the active queue.
     func appendToRadioQueue(_ ids: [String], remoteMetas: [RemoteTrackMeta] = []) {
         guard !ids.isEmpty else { return }

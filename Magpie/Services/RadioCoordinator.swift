@@ -53,6 +53,7 @@ final class RadioCoordinator {
     @ObservationIgnored private var seeds: [Track] = []
     @ObservationIgnored private var playedHistory: [Track] = []
     @ObservationIgnored private var seenKeys: Set<String> = []
+    @ObservationIgnored private var savedLocalQueue: (list: [String], anchor: String?)?
     @ObservationIgnored private var sessionID: UInt64 = 0
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var consecutiveEmptyRefills = 0
@@ -84,7 +85,7 @@ final class RadioCoordinator {
             self?.handleQueueExhausted()
         }
         player.onLocalPlayStarted = { [weak self] in
-            self?.stop()
+            self?.stop(restoreLocalQueue: false)
         }
     }
 
@@ -131,6 +132,11 @@ final class RadioCoordinator {
         guard !validSeeds.isEmpty else {
             phase = .failed(RadioError.noValidSeeds.localizedDescription)
             return
+        }
+
+        if !isActive {
+            let snapshot = player.localQueueSnapshot
+            savedLocalQueue = snapshot.list.isEmpty ? nil : snapshot
         }
 
         activeTask?.cancel()
@@ -293,7 +299,10 @@ final class RadioCoordinator {
         }
     }
 
-    func stop() {
+    func stop(restoreLocalQueue: Bool = true) {
+        let wasRunning = phase != .inactive
+        let saved = savedLocalQueue
+        savedLocalQueue = nil
         activeTask?.cancel()
         activeTask = nil
         sessionID &+= 1
@@ -306,6 +315,12 @@ final class RadioCoordinator {
         externalHitCount = 0
         consecutiveEmptyRefills = 0
         awaitingRefillAutoplay = false
+
+        if restoreLocalQueue && wasRunning {
+            let fallbackList = library.playable(library.paths(for: library.listSelection))
+            let targetList = (saved?.list.isEmpty == false) ? saved!.list : fallbackList
+            player.exitRadioQueue(restoring: targetList, anchor: saved?.anchor)
+        }
     }
 
     private func handleQueueExhausted() {
