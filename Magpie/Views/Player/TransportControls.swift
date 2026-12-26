@@ -120,9 +120,10 @@ struct FavoriteButton: View {
     var weight: Font.Weight = .semibold
 
     var body: some View {
-        let isFavorite = path.map(library.isFavorite) ?? false
+        let isRemote = path.map(RemoteTrackID.isRemote) ?? false
+        let isFavorite = !isRemote && (path.map(library.isFavorite) ?? false)
         Button {
-            if let path { library.toggleFavorite(path) }
+            if let path, !isRemote { library.toggleFavorite(path) }
         } label: {
             Image(systemName: isFavorite ? "star.fill" : "star")
                 .font(.system(size: size, weight: weight))
@@ -132,7 +133,7 @@ struct FavoriteButton: View {
                 .contentShape(.rect)
         }
         .buttonStyle(PressableStyle())
-        .disabled(path == nil)
-        .help(isFavorite ? "Unfavorite (⌘L)" : "Favorite (⌘L)")
+        .disabled(path == nil || isRemote)
+        .help(isRemote ? "Favorites are for local tracks" : isFavorite ? "Unfavorite (⌘L)" : "Favorite (⌘L)")
     }
 }

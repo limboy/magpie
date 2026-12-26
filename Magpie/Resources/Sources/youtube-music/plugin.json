@@ -1,0 +1,35 @@
+{
+  "id": "youtube-music",
+  "name": "YouTube Music",
+  "version": "1.0.0",
+  "main": "index.js",
+  "description": "Full tracks from YouTube Music",
+  "permissions": {
+    "network": [
+      "music.youtube.com",
+      "www.youtube.com",
+      "*.googlevideo.com",
+      "lh3.googleusercontent.com",
+      "*.ytimg.com",
+      "*.ggpht.com"
+    ],
+    "process": ["yt-dlp"]
+  },
+  "settings": [
+    {
+      "key": "cookiesFromBrowser",
+      "label": "Browser Cookies",
+      "type": "select",
+      "help": "Optional. Use browser cookies if YouTube asks to sign in.",
+      "options": [
+        { "value": "", "label": "None" },
+        { "value": "safari", "label": "Safari" },
+        { "value": "chrome", "label": "Google Chrome" },
+        { "value": "arc", "label": "Arc" },
+        { "value": "firefox", "label": "Firefox" },
+        { "value": "brave", "label": "Brave" },
+        { "value": "edge", "label": "Microsoft Edge" }
+      ]
+    }
+  ]
+}

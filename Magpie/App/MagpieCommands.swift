@@ -71,7 +71,7 @@ struct MagpieCommands: Commands {
                 if let path = player.currentPath { library.toggleFavorite(path) }
             }
             .keyboardShortcut("l")
-            .disabled(player.currentPath == nil)
+            .disabled(player.currentPath == nil || player.isCurrentTrackRemote)
         }
     }
 }

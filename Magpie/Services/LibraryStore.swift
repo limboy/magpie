@@ -37,6 +37,8 @@ final class LibraryStore {
         }
     }
     private(set) var tracks: [String: Track] = [:] { didSet { revision &+= 1 } }
+    /// In-memory remote tracks for transient sessions (never persisted).
+    let remote = EphemeralTrackStore()
     private(set) var isLoadingMetadata = false
     /// Bumped whenever what the song list shows from the library (collections,
     /// tracks, favorites, play counts) changes, so it can cache its rows.
@@ -95,6 +97,9 @@ final class LibraryStore {
         listSelection = selection
         isRestoring = false
 
+        ArtworkCache.shared.remoteMetadata = { [weak remote] id in remote?.meta(for: id) }
+        LyricsCache.shared.isPreview = { [weak remote] id in remote?.meta(for: id)?.isPreview ?? false }
+
         watcher.onChange = { [weak self] paths in self?.foldersChanged(paths) }
         watcher.watch(collections.flatMap(\.folders))
         // A disk or share coming back brings its collections' songs with it.
@@ -109,15 +114,21 @@ final class LibraryStore {
     // MARK: Queries
 
     func track(for path: String) -> Track {
+        if let remoteTrack = remote.track(for: path) { return remoteTrack }
         if let (file, index) = ChapterID.parse(path), let chapter = tracks[file]?.chapterTrack(index) {
             return chapter
         }
         return tracks[path] ?? .placeholder(path: path)
     }
 
+    func remoteMeta(for id: String) -> RemoteTrackMeta? {
+        remote.meta(for: id)
+    }
+
     /// The book a path is, or one of whose chapters it is.
     func book(_ path: String) -> Track? {
-        tracks[ChapterID.file(path)].flatMap { $0.isBook ? $0 : nil }
+        guard !RemoteTrackID.isRemote(path) else { return nil }
+        return tracks[ChapterID.file(path)].flatMap { $0.isBook ? $0 : nil }
     }
 
     func chapter(_ id: String) -> Chapter? {
@@ -165,6 +176,44 @@ final class LibraryStore {
         }
     }
 
+    /// Destination folder for saving a remote radio track into the currently active folder/collection.
+    func currentDownloadTarget(fallbackSeedPath: String? = nil) -> (folder: URL, collectionID: UUID?)? {
+        let fm = FileManager.default
+        func existingDir(_ path: String) -> URL? {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        switch listSelection {
+        case .folder(let id, let folder):
+            if let dir = existingDir(folder) { return (dir, id) }
+        case .collection(let id):
+            if let col = collection(id) {
+                if let folder = col.folders.first, let dir = existingDir(folder) {
+                    return (dir, id)
+                }
+                if let item = col.items.first,
+                   let dir = existingDir((ChapterID.file(item) as NSString).deletingLastPathComponent) {
+                    return (dir, id)
+                }
+            }
+        case .favorites, nil:
+            if let seedPath = fallbackSeedPath, !RemoteTrackID.isRemote(seedPath) {
+                let seedDir = (ChapterID.file(seedPath) as NSString).deletingLastPathComponent
+                if let dir = existingDir(seedDir) {
+                    let owner = collections.first { col in
+                        col.folders.contains { seedDir == $0 || seedDir.hasPrefix($0 + "/") }
+                    }?.id
+                    return (dir, owner)
+                }
+            }
+            if let first = collections.first, let folder = first.folders.first, let dir = existingDir(folder) {
+                return (dir, first.id)
+            }
+        }
+        return nil
+    }
+
     func addedDate(_ path: String, in item: SidebarItem?) -> Date? {
         if let id = item?.collectionID { return collection(id)?.addedAt[path] }
         return collections.lazy.compactMap { $0.addedAt[path] }.first
@@ -188,14 +237,17 @@ final class LibraryStore {
     // MARK: Mutations
 
     func toggleFavorite(_ path: String) {
+        guard !RemoteTrackID.isRemote(path) else { return }
         if favorites.contains(path) { favorites.remove(path) } else { favorites.insert(path) }
     }
 
     func recordPlay(_ path: String) {
+        guard !RemoteTrackID.isRemote(path) else { return }
         playCounts[ChapterID.file(path), default: 0] += 1
     }
 
     func setPosition(_ position: Double?, for path: String) {
+        guard !RemoteTrackID.isRemote(path) else { return }
         positions[ChapterID.file(path)] = position
         schedulePlaybackSave()
     }
@@ -353,7 +405,9 @@ final class LibraryStore {
     }
 
     func revealInFinder(_ paths: [String]) {
-        NSWorkspace.shared.activateFileViewerSelecting(Set(paths.map(ChapterID.file)).map { URL(fileURLWithPath: $0) })
+        let local = paths.filter { !RemoteTrackID.isRemote($0) }
+        guard !local.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(Set(local.map(ChapterID.file)).map { URL(fileURLWithPath: $0) })
     }
 
     // MARK: Metadata

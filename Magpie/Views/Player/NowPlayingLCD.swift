@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The player bar that floats over the bottom of the song list, modeled on
@@ -7,6 +8,8 @@ import SwiftUI
 struct NowPlayingLCD: View {
     @Environment(PlayerEngine.self) private var player
     @Environment(LibraryStore.self) private var library
+    @Environment(ResolverPluginManager.self) private var sources
+    @Environment(RadioCoordinator.self) private var radio
     @Environment(AppState.self) private var ui
     @State private var hovering = false
     @State private var hoveringArt = false
@@ -27,7 +30,7 @@ struct NowPlayingLCD: View {
         .frame(height: 54)
         // Only the threshold: the width changes on every frame while the
         // sidebar slides, and redoing the bar each time drops frames.
-        .onGeometryChange(for: Bool.self) { $0.size.width < 440 } action: { isCompact = $0 }
+        .onGeometryChange(for: Bool.self) { $0.size.width < 470 } action: { isCompact = $0 }
         // Song rows scroll underneath, so back the glass with a thick
         // material to keep the text over it readable.
         .background(.thickMaterial, in: .capsule)
@@ -37,6 +40,21 @@ struct NowPlayingLCD: View {
     }
 
     // MARK: Now playing
+
+    private var statusLine: (text: String, loading: Bool)? {
+        switch radio.phase {
+        case .analyzing(let count):
+            let label = count == 1 ? "Analyzing song…" : "Analyzing \(count) songs…"
+            return (label, true)
+        case .failed(let message):
+            return (message, false)
+        case .inactive, .active, .refilling:
+            if let text = player.loadState.statusText {
+                return (text, player.loadState.isLoading)
+            }
+            return nil
+        }
+    }
 
     private var nowPlaying: some View {
         let track = player.currentTrack
@@ -48,7 +66,20 @@ struct NowPlayingLCD: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(track == nil ? .secondary : .primary)
                     .lineLimit(1)
-                if track != nil {
+                if let status = statusLine, !hovering || track == nil {
+                    HStack(spacing: 5) {
+                        if status.loading {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                                .frame(width: 11, height: 11)
+                        }
+                        Text(status.text)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                } else if track != nil {
                     if hovering {
                         TimeLabels()
                     } else {
@@ -93,10 +124,88 @@ struct NowPlayingLCD: View {
 
     private var accessories: some View {
         HStack(spacing: 2) {
+            radioButton
             upNextButton
             lyricsButton
-            FavoriteButton(path: player.currentPath, size: Self.iconSize, weight: Self.iconWeight)
+            if let path = player.currentPath, RemoteTrackID.isRemote(path) {
+                downloadButton(for: path)
+            } else {
+                FavoriteButton(path: player.currentPath, size: Self.iconSize, weight: Self.iconWeight)
+            }
             if !isCompact { moreMenu }
+        }
+    }
+
+    private var radioButton: some View {
+        Button {
+            radio.toggleFromNowPlaying()
+        } label: {
+            accessoryIcon("dot.radiowaves.left.and.right")
+                .foregroundStyle(radio.isActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(!radio.canStartFromCurrentContext)
+        .help(radioButtonHelp)
+    }
+
+    private var radioButtonHelp: String {
+        if radio.isActive { return "Stop Radio" }
+        if let track = player.currentTrack {
+            if track.isBook || ChapterID.parse(track.path) != nil {
+                return "Radio isn't available for audiobooks"
+            }
+            return "Start Radio from \"\(track.title)\""
+        }
+        return "Start Radio"
+    }
+
+    @ViewBuilder
+    private func downloadButton(for remoteID: String) -> some View {
+        let state = radio.downloader.state(for: remoteID)
+        let folderName = radio.currentDownloadFolderName
+        let canDownload = radio.canDownloadToCurrentFolder(remoteID)
+
+        switch state {
+        case .downloading:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: Self.iconSize * 2, height: Self.iconSize * 2)
+                .help(folderName.map { "Downloading to \"\($0)\"…" } ?? "Downloading…")
+        case .downloaded(let fileURL):
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            } label: {
+                accessoryIcon("checkmark.circle.fill")
+                    .foregroundStyle(.tint)
+            }
+            .buttonStyle(PressableStyle())
+            .help("Saved to \"\(fileURL.deletingLastPathComponent().lastPathComponent)\" — Click to show in Finder")
+        case .failed(let message):
+            Button {
+                radio.downloadToCurrentFolder(remoteID)
+            } label: {
+                accessoryIcon("exclamationmark.arrow.circlepath")
+                    .foregroundStyle(.orange)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(!canDownload)
+            .help("Download failed: \(message) — Click to retry")
+        case .idle:
+            Button {
+                radio.downloadToCurrentFolder(remoteID)
+            } label: {
+                accessoryIcon("arrow.down.circle")
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(!canDownload)
+            .help(
+                canDownload
+                    ? (folderName.map { "Download to \"\($0)\"" } ?? "Download to Current Folder")
+                    : (library.remoteMeta(for: remoteID)?.resolverID == ITunesPreviewResolver.resolverID
+                        ? "30s previews cannot be downloaded"
+                        : "Select a folder or collection to download")
+            )
         }
     }
 
@@ -108,7 +217,7 @@ struct NowPlayingLCD: View {
                 .foregroundStyle(showingUpNext ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
         }
         .buttonStyle(PressableStyle())
-        .help("Up Next")
+        .help(radio.isActive ? "Radio Queue" : "Up Next")
         .popover(isPresented: $showingUpNext, arrowEdge: .top) { UpNextView() }
     }
 
@@ -136,27 +245,169 @@ struct NowPlayingLCD: View {
     }
 
     private var moreMenu: some View {
-        Menu {
-            Button("Show Player") { ui.toggleMode() }
-            if let path = player.currentPath {
-                Button("Show in Finder") { library.revealInFinder([path]) }
-            }
-            Divider()
-            Picker("Playback Speed", selection: Binding(get: { player.rate }, set: { player.rate = $0 })) {
-                ForEach(PlayerEngine.rates, id: \.self) { Text(formatRate($0)).tag($0) }
-            }
-            if let path = player.currentPath {
-                Divider()
-                Button("Get Info") { ui.infoPath = path }
-            }
-        } label: {
-            accessoryIcon("ellipsis")
+        MoreMenuButton(
+            symbol: "ellipsis",
+            iconSize: Self.iconSize,
+            iconWeight: Self.iconWeight,
+            help: "More"
+        ) { [ui, player, library, sources, radio] in
+            Self.buildMoreMenu(ui: ui, player: player, library: library, sources: sources, radio: radio)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("More")
+        .frame(width: Self.iconSize * 2, height: Self.iconSize * 2)
+    }
+
+    private static func buildMoreMenu(
+        ui: AppState,
+        player: PlayerEngine,
+        library: LibraryStore,
+        sources: ResolverPluginManager,
+        radio: RadioCoordinator
+    ) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        menu.addItem(menuActionItem("Show Player") { ui.toggleMode() })
+
+        if let path = player.currentPath {
+            if RemoteTrackID.isRemote(path) {
+                if case .downloaded(let url) = radio.downloader.state(for: path) {
+                    menu.addItem(menuActionItem("Show Downloaded File in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    })
+                } else if radio.canDownloadToCurrentFolder(path) {
+                    let label = radio.currentDownloadFolderName.map { "Download to \"\($0)\"" } ?? "Download to Current Folder"
+                    let isDownloading = radio.downloader.state(for: path) == .downloading
+                    menu.addItem(menuActionItem(label, enabled: !isDownloading) {
+                        radio.downloadToCurrentFolder(path)
+                    })
+                }
+                if let url = player.currentRemoteMeta?.externalPageURL {
+                    menu.addItem(menuActionItem("Open in Browser") {
+                        NSWorkspace.shared.open(url)
+                    })
+                }
+            } else {
+                menu.addItem(menuActionItem("Show in Finder") {
+                    library.revealInFinder([path])
+                })
+            }
+        }
+
+        menu.addItem(.separator())
+
+        let speedMenu = NSMenu()
+        speedMenu.autoenablesItems = false
+        for rate in PlayerEngine.rates {
+            speedMenu.addItem(menuActionItem(formatRate(rate), checked: player.rate == rate) {
+                player.rate = rate
+            })
+        }
+        let speedItem = NSMenuItem(title: "Playback Speed", action: nil, keyEquivalent: "")
+        speedItem.submenu = speedMenu
+        menu.addItem(speedItem)
+
+        let sourceMenu = NSMenu()
+        sourceMenu.autoenablesItems = false
+        for source in sources.availableSources {
+            sourceMenu.addItem(menuActionItem(source.name, checked: source.id == sources.selectedSourceID) {
+                radio.switchSource(source.id)
+            })
+        }
+        sourceMenu.addItem(.separator())
+        sourceMenu.addItem(menuActionItem("Settings…") {
+            if let item = NSApp.mainMenu?.items.first?.submenu?.items.first(where: { $0.keyEquivalent == "," }),
+               let action = item.action {
+                NSApp.sendAction(action, to: item.target, from: item)
+            } else {
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            }
+        })
+        let sourceItem = NSMenuItem(title: "Radio Source", action: nil, keyEquivalent: "")
+        sourceItem.submenu = sourceMenu
+        menu.addItem(sourceItem)
+
+        if radio.isActive {
+            menu.addItem(menuActionItem("Stop Radio") { radio.stop() })
+        }
+
+        if let path = player.currentPath, !RemoteTrackID.isRemote(path) {
+            menu.addItem(.separator())
+            menu.addItem(menuActionItem("Get Info") { ui.infoPath = path })
+        }
+
+        return menu
+    }
+
+    private static func menuActionItem(
+        _ title: String,
+        checked: Bool = false,
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> NSMenuItem {
+        let target = ClosureMenuTarget(action)
+        let item = NSMenuItem(title: title, action: #selector(ClosureMenuTarget.invoke), keyEquivalent: "")
+        item.target = target
+        item.representedObject = target
+        item.state = checked ? .on : .off
+        item.isEnabled = enabled
+        return item
+    }
+}
+
+/// Keeps a menu item's action closure alive via `representedObject`.
+private final class ClosureMenuTarget: NSObject {
+    private let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    @objc func invoke() { action() }
+}
+
+/// AppKit button that pops up a native `NSMenu` on click so submenus remain
+/// interactive even while SwiftUI re-renders playback progress underneath.
+private struct MoreMenuButton: NSViewRepresentable {
+    let symbol: String
+    let iconSize: CGFloat
+    let iconWeight: Font.Weight
+    let help: String
+    let buildMenu: () -> NSMenu
+
+    func makeCoordinator() -> Coordinator { Coordinator(buildMenu: buildMenu) }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton()
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.imagePosition = .imageOnly
+        button.toolTip = help
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.clicked(_:))
+        button.contentTintColor = .labelColor
+        let config = NSImage.SymbolConfiguration(pointSize: iconSize, weight: Self.nsWeight(iconWeight))
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: help)?.withSymbolConfiguration(config)
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.buildMenu = buildMenu
+        button.toolTip = help
+    }
+
+    private static func nsWeight(_ weight: Font.Weight) -> NSFont.Weight {
+        switch weight {
+        case .semibold: .semibold
+        case .bold: .bold
+        case .medium: .medium
+        default: .regular
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var buildMenu: () -> NSMenu
+        init(buildMenu: @escaping () -> NSMenu) { self.buildMenu = buildMenu }
+
+        @objc func clicked(_ sender: NSButton) {
+            let menu = buildMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        }
     }
 }
 

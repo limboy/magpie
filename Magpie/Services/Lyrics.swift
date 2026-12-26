@@ -33,37 +33,42 @@ nonisolated enum LyricsService {
         return url
     }()
 
-    @concurrent static func lyrics(for track: Track) async -> Lyrics {
+    @concurrent static func lyrics(for track: Track, ignoreDuration: Bool = false) async -> Lyrics {
         // An audiobook chapter has no song to look up, and a book's .lrc is
         // timed against the whole file rather than the chapter.
         guard ChapterID.parse(track.path) == nil else { return .none }
-        let sidecar = track.url.deletingPathExtension().appendingPathExtension("lrc")
-        if let data = try? Data(contentsOf: sidecar), let text = decode(data) {
-            // Timed lines play in sync; an .lrc without timestamps shows as plain text.
-            return parse(Record(syncedLyrics: text, plainLyrics: plainLRC(text)))
+        let isRemote = RemoteTrackID.isRemote(track.path)
+        if !isRemote {
+            let sidecar = track.url.deletingPathExtension().appendingPathExtension("lrc")
+            if let data = try? Data(contentsOf: sidecar), let text = decode(data) {
+                // Timed lines play in sync; an .lrc without timestamps shows as plain text.
+                return parse(Record(syncedLyrics: text, plainLyrics: plainLRC(text)))
+            }
         }
 
-        let cacheURL = cacheDirectory.appendingPathComponent(signature(track) + ".json")
+        let cacheURL = cacheDirectory.appendingPathComponent(signature(track, ignoreDuration: ignoreDuration) + ".json")
         if let data = try? Data(contentsOf: cacheURL),
            let record = try? JSONDecoder().decode(Record.self, from: data) {
             return parse(record)
         }
 
         // A nil record means the network failed; don't cache that, so it retries.
-        guard let record = await fetch(track) else { return .none }
+        guard let record = await fetch(track, ignoreDuration: ignoreDuration) else { return .none }
         if let data = try? JSONEncoder().encode(record) {
             try? data.write(to: cacheURL, options: .atomic)
         }
         return parse(record)
     }
 
-    private static func signature(_ track: Track) -> String {
-        let key = "\(track.path)|\(track.title)|\(track.artist)|\(track.album)|\(Int(track.duration.rounded()))"
+    private static func signature(_ track: Track, ignoreDuration: Bool) -> String {
+        let prefix = RemoteTrackID.isRemote(track.path) ? "remote" : track.path
+        let length = ignoreDuration ? 0 : Int(track.duration.rounded())
+        let key = "\(prefix)|\(track.title)|\(track.artist)|\(track.album)|\(length)"
         return Insecure.SHA1.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func fetch(_ track: Track) async -> Record? {
-        let duration = track.duration > 0 ? Int(track.duration.rounded()) : nil
+    private static func fetch(_ track: Track, ignoreDuration: Bool) async -> Record? {
+        let duration = (!ignoreDuration && track.duration > 0) ? Int(track.duration.rounded()) : nil
 
         // 1. Exact match: best quality when artist and title are both known.
         if !track.artist.isEmpty {
@@ -216,6 +221,7 @@ nonisolated enum LyricsService {
 final class LyricsCache {
     static let shared = LyricsCache()
     private var values: [String: Lyrics] = [:]
+    var isPreview: ((String) -> Bool)?
 
     static func key(_ track: Track) -> String {
         "\(track.path)|\(track.title)|\(track.artist)|\(Int(track.duration))"
@@ -225,7 +231,8 @@ final class LyricsCache {
 
     func load(_ track: Track) async -> Lyrics {
         if let value = cached(track) { return value }
-        let value = await LyricsService.lyrics(for: track)
+        let ignoreDuration = isPreview?(track.path) ?? false
+        let value = await LyricsService.lyrics(for: track, ignoreDuration: ignoreDuration)
         values[Self.key(track)] = value
         return value
     }

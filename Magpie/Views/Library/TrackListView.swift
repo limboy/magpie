@@ -20,6 +20,7 @@ nonisolated struct TrackRow: Identifiable, Hashable {
 struct TrackListView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(PlayerEngine.self) private var player
+    @Environment(RadioCoordinator.self) private var radio
     @Environment(AppState.self) private var ui
 
     @State private var selection = Set<String>()
@@ -232,8 +233,15 @@ struct TrackListView: View {
                 .item("Play") { player.play(firstSong, in: queueIDs(fallback: ids)) },
                 .item("Play Next") { player.playNext(ordered) },
                 .item("Add to Queue") { player.addToQueue(ordered) },
-                .separator,
             ]
+            let radioSeeds = ordered.filter { ChapterID.parse($0) == nil }
+            if !inBook, !radioSeeds.isEmpty {
+                let title = radioSeeds.count == 1 ? "Start Radio" : "Start Radio from \(radioSeeds.count) Songs"
+                entries += [
+                    .item(title) { radio.start(from: radioSeeds.map(library.track(for:))) },
+                ]
+            }
+            entries += [.separator]
         }
         entries += [.item(allFavorite ? "Unfavorite" : "Favorite") {
             for id in selected where library.isFavorite(id) == allFavorite { library.toggleFavorite(id) }

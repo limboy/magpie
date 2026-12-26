@@ -6,14 +6,16 @@ struct MagpieApp: App {
 
     var body: some Scene {
         // The main window belongs to AppKit (MainWindowController). Attach
-        // menus to the existing About scene instead of registering an empty
-        // Settings window that SwiftUI can present.
+        // menus to the About scene and expose resolver plugin configuration in Settings.
         AboutWindow()
             .commands {
                 AboutCommand()
                 MagpieCommands(library: app.library, player: app.player, ui: app.ui, updater: app.updater)
-                CommandGroup(replacing: .appSettings) {}
             }
+        Settings {
+            RadioSettingsView()
+                .environment(app.sources)
+        }
     }
 }
 
@@ -21,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let ui: AppState
     let library: LibraryStore
     let player: PlayerEngine
+    let sources: ResolverPluginManager
+    let radio: RadioCoordinator
     let updater = Updater()
     private var windowController: MainWindowController?
 
@@ -30,13 +34,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ui = AppState()
         library = LibraryStore()
         player = PlayerEngine(library: library)
+        sources = ResolverPluginManager(registry: player.resolvers)
+        radio = RadioCoordinator(library: library, player: player, sources: sources)
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // One window, no tabs (and no tab items in the View menu).
         NSWindow.allowsAutomaticWindowTabbing = false
-        let controller = MainWindowController(library: library, player: player, ui: ui)
+        let controller = MainWindowController(library: library, player: player, sources: sources, radio: radio, ui: ui)
         windowController = controller
         controller.showWindow(nil)
     }

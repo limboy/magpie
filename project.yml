@@ -22,6 +22,11 @@ targets:
     platform: macOS
     sources:
       - path: Magpie
+        excludes:
+          - Resources/Sources
+      - path: Magpie/Resources/Sources
+        type: folder
+        buildPhase: resources
       # An Icon Composer icon; actool compiles it into the app icon.
       - path: assets/app.icon
         type: file

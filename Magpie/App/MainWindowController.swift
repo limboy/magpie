@@ -8,6 +8,8 @@ import SwiftUI
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     private let library: LibraryStore
     private let player: PlayerEngine
+    private let sources: ResolverPluginManager
+    private let radio: RadioCoordinator
     private let ui: AppState
     private let split: LibrarySplitController
     /// The latest item made for each identifier, to update in place.
@@ -15,15 +17,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private var searchFocusRequest: Int
     private var wantsSearchFocus = false
 
-    init(library: LibraryStore, player: PlayerEngine, ui: AppState) {
+    init(library: LibraryStore, player: PlayerEngine, sources: ResolverPluginManager, radio: RadioCoordinator, ui: AppState) {
         self.library = library
         self.player = player
+        self.sources = sources
+        self.radio = radio
         self.ui = ui
-        split = LibrarySplitController(library: library, player: player, ui: ui)
+        split = LibrarySplitController(library: library, player: player, sources: sources, radio: radio, ui: ui)
         searchFocusRequest = ui.searchFocusRequest
 
         let root = NSHostingController(
-            rootView: ContentView(split: split).environment(library).environment(player).environment(ui)
+            rootView: ContentView(split: split)
+                .environment(library)
+                .environment(player)
+                .environment(sources)
+                .environment(radio)
+                .environment(ui)
         )
         root.sceneBridgingOptions = []
         let window = NSWindow(contentViewController: root)

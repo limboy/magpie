@@ -7,6 +7,7 @@ import Observation
 final class PlayerEngine {
     private(set) var currentPath: String?
     private(set) var isPlaying = false
+    private(set) var loadState: PlaybackLoadState = .idle
     private(set) var currentTime: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
     /// The play order — the source list, shuffled when shuffle is on.
@@ -14,7 +15,12 @@ final class PlayerEngine {
     /// Songs added with Play Next or Add to Queue. They play, in order, before
     /// the queue carries on.
     private(set) var upNext: [QueueEntry] = [] {
-        didSet { UserDefaults.standard.set(upNext.map(\.path), forKey: "upNext") }
+        didSet {
+            UserDefaults.standard.set(
+                upNext.map(\.path).filter { !RemoteTrackID.isRemote($0) },
+                forKey: "upNext"
+            )
+        }
     }
 
     var volume: Double {
@@ -51,8 +57,10 @@ final class PlayerEngine {
     }
 
     let library: LibraryStore
+    let resolvers: ResolverRegistry
 
     @ObservationIgnored private let player = AVQueuePlayer()
+    @ObservationIgnored private let proxy = StreamProxyServer()
     /// The item for `currentPath`. The player may already have moved past it
     /// by the time we hear it finished.
     @ObservationIgnored private var playingItem: AVPlayerItem? {
@@ -64,10 +72,15 @@ final class PlayerEngine {
         }
     }
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     /// Files in a row that couldn't be opened, so a queue of missing files
     /// stops rather than spins.
     @ObservationIgnored private var consecutiveFailures = 0
     private static let maxConsecutiveFailures = 20
+    private static let maxRemoteConsecutiveFailures = 4
+    /// Resolve the next remote track only once the current track is close to ending,
+    /// so short-lived stream URLs don't expire before hand-off.
+    private static let remotePreloadLeadTime: TimeInterval = 25
     /// The next track, queued behind the current one so it starts without a gap.
     @ObservationIgnored private var upcoming: (item: AVPlayerItem, path: String, fromUpNext: Bool)?
     /// The queue's place: the last song it played. Songs from Up Next don't move it.
@@ -80,12 +93,22 @@ final class PlayerEngine {
     /// Set when a track ends, so leaving it doesn't overwrite where its book carries on.
     @ObservationIgnored private var positionSettled = false
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var preloadTask: Task<Void, Never>?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private var preloadedRemoteForPath: String?
+    @ObservationIgnored private var retriedStreamForCurrent = false
+    /// Hooks for an active `RadioCoordinator` to refill, resume after exhaustion, or end its session.
+    @ObservationIgnored var onQueueAdvanced: (() -> Void)?
+    @ObservationIgnored var onQueueExhausted: (() -> Void)?
+    @ObservationIgnored var onLocalPlayStarted: (() -> Void)?
 
     /// Tracks at least this long remember where you left off (audiobooks, podcasts, mixes).
     private static let resumableDuration: TimeInterval = 10 * 60
 
-    init(library: LibraryStore) {
+    init(library: LibraryStore, resolvers: ResolverRegistry = ResolverRegistry()) {
         self.library = library
+        self.resolvers = resolvers
         let defaults = UserDefaults.standard
         volume = defaults.object(forKey: "volume") as? Double ?? 1
         shuffle = defaults.bool(forKey: "shuffle")
@@ -96,9 +119,12 @@ final class PlayerEngine {
         player.defaultRate = rate
         player.actionAtItemEnd = .advance
         upNext = (defaults.stringArray(forKey: "upNext") ?? [])
-            .filter { FileManager.default.fileExists(atPath: ChapterID.file($0)) }
+            .filter { !RemoteTrackID.isRemote($0) && FileManager.default.fileExists(atPath: ChapterID.file($0)) }
             .map { QueueEntry(path: $0) }
 
+        timeControlObservation = Self.observeTimeControl(player) { [weak self] status in
+            self?.timeControlStatusChanged(status)
+        }
         observeTime()
         observeNotifications()
         configureRemoteCommands()
@@ -106,6 +132,8 @@ final class PlayerEngine {
     }
 
     var currentTrack: Track? { currentPath.map(library.track(for:)) }
+    var isCurrentTrackRemote: Bool { currentPath.map(RemoteTrackID.isRemote) ?? false }
+    var currentRemoteMeta: RemoteTrackMeta? { currentPath.flatMap(library.remoteMeta(for:)) }
 
     // MARK: Chapters
 
@@ -143,12 +171,65 @@ final class PlayerEngine {
     // MARK: Transport
 
     func play(_ path: String, in list: [String]) {
+        onLocalPlayStarted?()
         let list = library.playable(list)
         let (path, startAt) = startingPoint(path)
         sourceQueue = list.contains(path) ? list : ownQueue(path)
         rebuildQueue(startingWith: path)
         queuePath = path
         load(path, autoplay: true, startAt: startAt)
+        pruneRemoteStore()
+    }
+
+    /// Plays a transient queue of remote tracks without touching local library persistence.
+    func playRemoteQueue(_ metas: [RemoteTrackMeta], startingAt index: Int = 0) {
+        guard !metas.isEmpty else { return }
+        let ids = metas.map(\.id)
+        let startIndex = ids.indices.contains(index) ? index : 0
+        playRadioQueue(Array(ids[startIndex...]) + Array(ids[..<startIndex]), remoteMetas: metas)
+    }
+
+    /// Plays a radio queue mixing local file paths and remote IDs in curated order.
+    func playRadioQueue(_ ids: [String], remoteMetas: [RemoteTrackMeta] = []) {
+        guard !ids.isEmpty else { return }
+        library.remote.register(remoteMetas)
+        sourceQueue = ids
+        queue = ids
+        queuePath = ids[0]
+        consecutiveFailures = 0
+        load(ids[0], autoplay: true)
+        pruneRemoteStore()
+    }
+
+    /// Keeps the current song playing seamlessly and replaces the upcoming queue
+    /// with the newly generated radio tracks.
+    func setRadioQueueAfterCurrent(_ ids: [String], remoteMetas: [RemoteTrackMeta] = []) {
+        guard let current = currentPath, playingItem != nil, !ids.isEmpty else {
+            playRadioQueue(ids, remoteMetas: remoteMetas)
+            return
+        }
+        library.remote.register(remoteMetas)
+        let fresh = ids.filter { $0 != current }
+        guard !fresh.isEmpty else { return }
+        let combined = [current] + fresh
+        sourceQueue = combined
+        queue = combined
+        queuePath = current
+        preloadedRemoteForPath = nil
+        preloadNext()
+        pruneRemoteStore()
+    }
+
+    /// Appends newly resolved radio tracks to the end of the active queue.
+    func appendToRadioQueue(_ ids: [String], remoteMetas: [RemoteTrackMeta] = []) {
+        guard !ids.isEmpty else { return }
+        library.remote.register(remoteMetas)
+        let existing = Set(queue)
+        let fresh = ids.filter { !existing.contains($0) }
+        guard !fresh.isEmpty else { return }
+        sourceQueue.append(contentsOf: fresh)
+        queue.append(contentsOf: fresh)
+        if playingItem != nil { preloadNext() }
     }
 
     func togglePlayPause() {
@@ -156,19 +237,34 @@ final class PlayerEngine {
     }
 
     func resume() {
-        guard currentPath != nil else {
+        guard let path = currentPath else {
             let list = library.playable(library.paths(for: library.selection))
             if let first = queue.first ?? list.first { play(first, in: list) }
             return
         }
+        if RemoteTrackID.isRemote(path), playingItem == nil {
+            if loadState == .resolving {
+                isPlaying = true
+                updateNowPlayingTime()
+            } else {
+                load(path, autoplay: true)
+            }
+            return
+        }
         player.play()
         isPlaying = true
+        if isCurrentTrackRemote, player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            loadState = .buffering
+        } else if case .failed = loadState {
+            loadState = .idle
+        }
         updateNowPlayingTime()
     }
 
     func pause() {
         player.pause()
         isPlaying = false
+        if loadState.isLoading { loadState = .idle }
         savePosition(force: true)
         updateNowPlayingTime()
     }
@@ -221,6 +317,12 @@ final class PlayerEngine {
         var ahead = Array(queue[(index + 1)...])
         if repeatMode == .all { ahead += queue[...index] }
         return ahead
+    }
+
+    /// Tracks remaining after `queuePath`, ignoring repeat-all wraparound.
+    var queueRemainingAfterCurrent: Int {
+        guard let index = queuePath.flatMap(queue.firstIndex(of:)) else { return queue.count }
+        return max(0, queue.count - index - 1)
     }
 
     /// The track that plays when the current one ends on its own, if any.
@@ -277,6 +379,7 @@ final class PlayerEngine {
         guard queue.contains(path) else { return }
         queuePath = path
         load(path, autoplay: true, startAt: resumePoint(for: path))
+        onQueueAdvanced?()
     }
 
     /// Updates the next track without disturbing the current item's playback.
@@ -299,11 +402,20 @@ final class PlayerEngine {
             self.upcoming = (upcoming.item, next.path, next.fromUpNext)
             return
         }
+        preloadTask?.cancel()
+        preloadTask = nil
         if let upcoming {
             if upcoming.item !== playingItem { player.remove(upcoming.item) }
             self.upcoming = nil
         }
         guard let (path, fromUpNext) = next else { return }
+        if RemoteTrackID.isRemote(path) {
+            // Defer remote stream resolution until the current track is close to ending.
+            let remaining = duration > 0 ? duration - currentTime : 0
+            guard duration > 0, remaining <= Self.remotePreloadLeadTime else { return }
+            scheduleRemotePreload(path: path, fromUpNext: fromUpNext, after: playingItem)
+            return
+        }
         // The next chapter: keep playing the same item, and catch up as it crosses over.
         if continuesChapter {
             upcoming = (playingItem, path, fromUpNext)
@@ -315,6 +427,33 @@ final class PlayerEngine {
         item.forwardPlaybackEndTime = endTime(path)
         player.insert(item, after: playingItem)
         upcoming = (item, path, fromUpNext)
+    }
+
+    private func scheduleRemotePreload(path: String, fromUpNext: Bool, after currentItem: AVPlayerItem) {
+        guard let meta = library.remoteMeta(for: path) else { return }
+        let generation = loadGeneration
+        let currentKey = currentPath
+        preloadedRemoteForPath = currentKey
+        preloadTask?.cancel()
+        preloadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = try await self.resolvers.resolveStream(for: meta)
+                guard !Task.isCancelled, generation == self.loadGeneration, self.currentPath == currentKey else { return }
+                let localURL = try await self.proxy.register(stream)
+                guard !Task.isCancelled, generation == self.loadGeneration,
+                      self.currentPath == currentKey, self.playingItem === currentItem,
+                      self.nextUp?.path == path else { return }
+                let item = Self.makeRemoteItem(localURL)
+                if let existing = self.upcoming, existing.item !== currentItem {
+                    self.player.remove(existing.item)
+                }
+                self.player.insert(item, after: currentItem)
+                self.upcoming = (item, path, fromUpNext)
+            } catch {
+                // Preload is best-effort; if it fails, `advance` will resolve and handle errors normally.
+            }
+        }
     }
 
     private func advance(by step: Int, automatic: Bool) {
@@ -330,8 +469,9 @@ final class PlayerEngine {
         var target = step < 0 && current != queuePath && index >= 0 ? index : index + step
         if target >= queue.count {
             guard repeatMode == .all || !automatic else {
-                // End of the queue: stop on the last track, rewound.
+                // End of the queue: stop on the last track, rewound, and notify radio if active.
                 load(current, autoplay: false)
+                onQueueExhausted?()
                 return
             }
             target = 0
@@ -340,19 +480,44 @@ final class PlayerEngine {
         }
         queuePath = queue[target]
         load(queue[target], autoplay: automatic || isPlaying, startAt: resumePoint(for: queue[target]))
+        onQueueAdvanced?()
     }
 
     private func load(_ path: String, autoplay: Bool, startAt: TimeInterval? = nil) {
+        loadTask?.cancel()
+        loadTask = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        loadGeneration &+= 1
+        preloadedRemoteForPath = nil
+        retriedStreamForCurrent = false
+
         savePosition(force: true, leaving: true)
         currentPath = path
-        library.lastTrackPath = path
-        let item = Self.makeItem(path)
+        if !RemoteTrackID.isRemote(path) {
+            library.lastTrackPath = path
+        }
         player.removeAllItems()
         upcoming = nil
-        player.insert(item, after: nil)
-        playingItem = item
         currentTime = startAt ?? 0
         duration = library.track(for: path).duration
+
+        if RemoteTrackID.isRemote(path) {
+            playingItem = nil
+            isPlaying = autoplay
+            loadState = .resolving
+            trackDidStart()
+            let generation = loadGeneration
+            loadTask = Task { [weak self] in
+                await self?.loadRemote(path, generation: generation, autoplay: autoplay, forceRefresh: false)
+            }
+            return
+        }
+
+        loadState = .idle
+        let item = Self.makeItem(path)
+        player.insert(item, after: nil)
+        playingItem = item
         let begin = fileOffset + (startAt ?? 0)
         if begin > 0 {
             player.seek(to: CMTime(seconds: begin, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -365,6 +530,42 @@ final class PlayerEngine {
         trackDidStart()
     }
 
+    private func loadRemote(_ path: String, generation: UInt64, autoplay: Bool, forceRefresh: Bool) async {
+        guard let meta = library.remoteMeta(for: path) else {
+            guard generation == loadGeneration, currentPath == path else { return }
+            handlePlaybackFailure(reason: "Track unavailable", allowStreamRetry: false)
+            return
+        }
+        do {
+            let stream = try await resolvers.resolveStream(for: meta, forceRefresh: forceRefresh)
+            guard !Task.isCancelled, generation == loadGeneration, currentPath == path else { return }
+            let localURL = try await proxy.register(stream)
+            guard !Task.isCancelled, generation == loadGeneration, currentPath == path else { return }
+
+            let item = Self.makeRemoteItem(localURL)
+            player.removeAllItems()
+            upcoming = nil
+            player.insert(item, after: nil)
+            playingItem = item
+            // Respect a pause issued while the stream was still resolving.
+            let shouldPlay = autoplay && isPlaying
+            if shouldPlay {
+                loadState = .buffering
+                player.play()
+            } else {
+                loadState = .idle
+                player.pause()
+            }
+            preloadNext()
+            updateNowPlayingTime()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, generation == loadGeneration, currentPath == path else { return }
+            handlePlaybackFailure(reason: error.localizedDescription, allowStreamRetry: false)
+        }
+    }
+
     private static func makeItem(_ path: String) -> AVPlayerItem {
         let item = AVPlayerItem(url: URL(fileURLWithPath: ChapterID.file(path)))
         // The best quality for music when the speed isn't 1×.
@@ -372,22 +573,45 @@ final class PlayerEngine {
         return item
     }
 
+    private static func makeRemoteItem(_ url: URL) -> AVPlayerItem {
+        let item = AVPlayerItem(url: url)
+        item.audioTimePitchAlgorithm = .spectral
+        return item
+    }
+
+    private func pruneRemoteStore() {
+        var active = Set(queue.filter(RemoteTrackID.isRemote))
+        active.formUnion(upNext.map(\.path).filter(RemoteTrackID.isRemote))
+        if let currentPath, RemoteTrackID.isRemote(currentPath) { active.insert(currentPath) }
+        library.remote.prune(keeping: active)
+    }
+
     /// The player moved on to the queued track by itself; catch up with it.
     private func adoptUpcoming() {
         guard let upcoming else { return }
         self.upcoming = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        preloadedRemoteForPath = nil
+        retriedStreamForCurrent = false
         if upcoming.fromUpNext {
             upNext.removeFirst()
         } else if upcoming.path != currentPath {
             queuePath = upcoming.path
         }
         currentPath = upcoming.path
-        library.lastTrackPath = upcoming.path
+        if !RemoteTrackID.isRemote(upcoming.path) {
+            library.lastTrackPath = upcoming.path
+        }
         playingItem = upcoming.item
         currentTime = 0
         duration = library.track(for: upcoming.path).duration
+        if !RemoteTrackID.isRemote(upcoming.path) || player.timeControlStatus == .playing {
+            loadState = .idle
+        }
         preloadNext()
         trackDidStart()
+        onQueueAdvanced?()
     }
 
     private func trackDidStart() {
@@ -466,6 +690,11 @@ final class PlayerEngine {
             duration = itemDuration
             updateNowPlaying()
         }
+        if let path = currentPath, preloadedRemoteForPath != path,
+           duration > 0, duration - currentTime <= Self.remotePreloadLeadTime,
+           let next = nextUp, RemoteTrackID.isRemote(next.path), upcoming?.path != next.path {
+            preloadNext()
+        }
         if isPlaying { savePosition() }
     }
 
@@ -480,9 +709,10 @@ final class PlayerEngine {
         })
         observers.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             let item = note.object as? AVPlayerItem
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "Playback failed"
             MainActor.assumeIsolated {
                 guard let self, item === self.playingItem else { return }
-                self.advance(by: 1, automatic: true)
+                self.handlePlaybackFailure(reason: message, allowStreamRetry: true)
             }
         })
         observers.append(center.addObserver(forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main) { [weak self] _ in
@@ -490,6 +720,7 @@ final class PlayerEngine {
                 guard let self else { return }
                 // Catches pauses we didn't ask for, like an audio route change.
                 if self.player.rate == 0, self.player.timeControlStatus == .paused, self.isPlaying,
+                   self.loadState != .resolving,
                    self.player.currentItem?.status == .readyToPlay, self.currentTime < self.duration - 1 {
                     self.isPlaying = false
                     self.updateNowPlayingTime()
@@ -498,10 +729,26 @@ final class PlayerEngine {
         })
         observers.append(center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.proxy.stop()
                 self?.savePosition(force: true)
                 self?.library.saveNow()
             }
         })
+    }
+
+    private func timeControlStatusChanged(_ status: AVPlayer.TimeControlStatus) {
+        guard isCurrentTrackRemote else { return }
+        switch status {
+        case .waitingToPlayAtSpecifiedRate:
+            if isPlaying, loadState != .resolving { loadState = .buffering }
+        case .playing:
+            consecutiveFailures = 0
+            if loadState != .resolving { loadState = .idle }
+        case .paused:
+            if loadState == .buffering { loadState = .idle }
+        @unknown default:
+            break
+        }
     }
 
     private func itemStatusChanged(_ id: ObjectIdentifier, failed: Bool) {
@@ -510,14 +757,30 @@ final class PlayerEngine {
             consecutiveFailures = 0
             return
         }
-        // The file couldn't be opened (deleted, moved, unreadable). The
-        // player drops it without any end notification and keeps its rate,
-        // so nothing else would notice: move on, or stop after a run of them.
+        let reason = playingItem.error?.localizedDescription ?? "Stream failed to load"
+        handlePlaybackFailure(reason: reason, allowStreamRetry: true)
+    }
+
+    private func handlePlaybackFailure(reason: String, allowStreamRetry: Bool) {
+        if let path = currentPath, RemoteTrackID.isRemote(path), allowStreamRetry, !retriedStreamForCurrent {
+            retriedStreamForCurrent = true
+            loadState = .resolving
+            let generation = loadGeneration
+            loadTask?.cancel()
+            loadTask = Task { [weak self] in
+                await self?.loadRemote(path, generation: generation, autoplay: self?.isPlaying ?? false, forceRefresh: true)
+            }
+            return
+        }
+        // The file or stream couldn't be opened. The player drops it without any
+        // end notification and keeps its rate, so move on or stop after a run of them.
         consecutiveFailures += 1
         positionSettled = true
-        guard isPlaying, consecutiveFailures < Self.maxConsecutiveFailures else {
+        let limit = isCurrentTrackRemote ? Self.maxRemoteConsecutiveFailures : Self.maxConsecutiveFailures
+        guard isPlaying, consecutiveFailures < limit else {
             player.pause()
             isPlaying = false
+            loadState = isCurrentTrackRemote ? .failed(reason) : .idle
             updateNowPlayingTime()
             return
         }
@@ -533,6 +796,15 @@ final class PlayerEngine {
             let status = item.status
             guard status != .unknown else { return }
             Task { @MainActor in action(id, status == .failed) }
+        }
+    }
+
+    nonisolated private static func observeTimeControl(
+        _ player: AVQueuePlayer, _ action: @escaping @MainActor @Sendable (AVPlayer.TimeControlStatus) -> Void
+    ) -> NSKeyValueObservation {
+        player.observe(\.timeControlStatus, options: [.new]) { player, _ in
+            let status = player.timeControlStatus
+            Task { @MainActor in action(status) }
         }
     }
 
@@ -627,10 +899,17 @@ final class PlayerEngine {
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
 
         let path = track.path
+        let remoteMeta = RemoteTrackID.isRemote(path) ? library.remoteMeta(for: path) : nil
         artworkTask?.cancel()
         artworkTask = Task {
-            guard let image = await MetadataReader.artwork(path: path, maxPixel: 600),
-                  !Task.isCancelled, path == currentPath else { return }
+            let image: SendableImage?
+            if RemoteTrackID.isRemote(path) {
+                guard let url = remoteMeta?.artworkURL else { return }
+                image = await MetadataReader.artwork(url: url, headers: remoteMeta?.artworkHeaders ?? [:], maxPixel: 600)
+            } else {
+                image = await MetadataReader.artwork(path: path, maxPixel: 600)
+            }
+            guard let image, !Task.isCancelled, path == currentPath else { return }
             MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] = Self.artwork(image)
         }
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The immersive full-window player: artwork, controls, and synced lyrics
@@ -98,6 +99,7 @@ private struct NowPlayingPanel: View {
 
 private struct TrackTitle: View {
     @Environment(PlayerEngine.self) private var player
+    @Environment(RadioCoordinator.self) private var radio
 
     var body: some View {
         let track = player.currentTrack
@@ -106,14 +108,85 @@ private struct TrackTitle: View {
                 Text(track?.title ?? "Not Playing")
                     .font(.system(size: 19, weight: .semibold))
                     .lineLimit(1)
-                Text(track?.subtitle ?? " ")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .lineLimit(1)
+                if let status = player.loadState.statusText {
+                    HStack(spacing: 6) {
+                        if player.loadState.isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .colorScheme(.dark)
+                        }
+                        Text(status)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(track?.subtitle ?? " ")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
-            FavoriteButton(path: player.currentPath, size: 15)
-                .foregroundStyle(.white.opacity(0.8))
+            if let path = player.currentPath, RemoteTrackID.isRemote(path) {
+                remoteDownloadButton(for: path)
+            } else {
+                FavoriteButton(path: player.currentPath, size: 15)
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func remoteDownloadButton(for remoteID: String) -> some View {
+        let state = radio.downloader.state(for: remoteID)
+        let folderName = radio.currentDownloadFolderName
+        let canDownload = radio.canDownloadToCurrentFolder(remoteID)
+
+        switch state {
+        case .downloading:
+            ProgressView()
+                .controlSize(.small)
+                .colorScheme(.dark)
+                .frame(width: 30, height: 30)
+        case .downloaded(let url):
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } label: {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.tint)
+                    .frame(width: 30, height: 30)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(PressableStyle())
+            .help("Saved to \"\(url.deletingLastPathComponent().lastPathComponent)\"")
+        case .failed(let message):
+            Button {
+                radio.downloadToCurrentFolder(remoteID)
+            } label: {
+                Image(systemName: "exclamationmark.arrow.circlepath")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .frame(width: 30, height: 30)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(!canDownload)
+            .help("Download failed: \(message)")
+        case .idle:
+            Button {
+                radio.downloadToCurrentFolder(remoteID)
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 30, height: 30)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(!canDownload)
+            .help(folderName.map { "Download to \"\($0)\"" } ?? "Download to Current Folder")
         }
     }
 }

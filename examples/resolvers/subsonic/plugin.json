@@ -1,0 +1,38 @@
+{
+  "id": "subsonic",
+  "name": "Navidrome / Subsonic",
+  "version": "1.0.0",
+  "main": "index.js",
+  "description": "Resolves full tracks from a Subsonic / OpenSubsonic server (Navidrome, Gonic, Subsonic).",
+  "permissions": {
+    "network": ["{setting:server}"]
+  },
+  "settings": [
+    {
+      "key": "server",
+      "label": "Server URL",
+      "type": "text",
+      "help": "Base URL, e.g. https://music.example.com"
+    },
+    {
+      "key": "username",
+      "label": "Username",
+      "type": "text"
+    },
+    {
+      "key": "password",
+      "label": "Password",
+      "type": "password"
+    },
+    {
+      "key": "format",
+      "label": "Format",
+      "type": "select",
+      "options": [
+        { "value": "raw", "label": "Original (raw)" },
+        { "value": "mp3", "label": "MP3" },
+        { "value": "aac", "label": "AAC" }
+      ]
+    }
+  ]
+}

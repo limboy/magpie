@@ -55,6 +55,25 @@ nonisolated enum MetadataReader {
         return thumbnail(data, maxPixel: maxPixel)
     }
 
+    @concurrent static func artwork(url: URL, headers: [String: String] = [:], maxPixel: Int) async -> SendableImage? {
+        guard let data = await remoteArtworkData(url: url, headers: headers) else { return nil }
+        return thumbnail(data, maxPixel: maxPixel)
+    }
+
+    private static let maxRemoteArtworkBytes = 10 * 1024 * 1024
+
+    private static func remoteArtworkData(url: URL, headers: [String: String]) async -> Data? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              !data.isEmpty, data.count <= maxRemoteArtworkBytes else {
+            return nil
+        }
+        return data
+    }
+
     private static func artworkData(path: String) async -> Data? {
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         if let metadata = try? await asset.load(.commonMetadata),
@@ -86,6 +105,15 @@ nonisolated enum MetadataReader {
     /// A 3×3 grid of colours sampled from the artwork, tuned to sit behind white text.
     @concurrent static func palette(path: String) async -> [RGB]? {
         guard let image = await artwork(path: path, maxPixel: 64)?.cgImage else { return nil }
+        return samplePalette(from: image)
+    }
+
+    @concurrent static func palette(url: URL, headers: [String: String] = [:]) async -> [RGB]? {
+        guard let image = await artwork(url: url, headers: headers, maxPixel: 64)?.cgImage else { return nil }
+        return samplePalette(from: image)
+    }
+
+    private static func samplePalette(from image: CGImage) -> [RGB]? {
         let side = 3
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
@@ -121,6 +149,8 @@ final class ArtworkCache {
 
     /// Bumped when a file changes on disk, so views showing it reload.
     private(set) var generations: [String: Int] = [:]
+    /// Resolves remote artwork URL + headers for transient remote track IDs.
+    @ObservationIgnored var remoteMetadata: ((String) -> RemoteTrackMeta?)?
 
     @ObservationIgnored private let images: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
@@ -155,15 +185,22 @@ final class ArtworkCache {
     }
 
     func image(_ path: String, maxPixel: Int) async -> NSImage? {
-        let path = ChapterID.file(path)
+        let path = RemoteTrackID.isRemote(path) ? path : ChapterID.file(path)
         let key = key(path, maxPixel)
         if let image = images.object(forKey: key as NSString) { return image }
         if isMissing(path) { return nil }
         if let task = inflight[key] { return await task.value }
 
+        let remote = RemoteTrackID.isRemote(path) ? remoteMetadata?(path) : nil
         let task = Task<NSImage?, Never> {
-            guard let art = await MetadataReader.artwork(path: path, maxPixel: maxPixel) else { return nil }
-            return NSImage(cgImage: art.cgImage, size: .zero)
+            let art: SendableImage?
+            if RemoteTrackID.isRemote(path) {
+                guard let url = remote?.artworkURL else { return nil }
+                art = await MetadataReader.artwork(url: url, headers: remote?.artworkHeaders ?? [:], maxPixel: maxPixel)
+            } else {
+                art = await MetadataReader.artwork(path: path, maxPixel: maxPixel)
+            }
+            return art.map { NSImage(cgImage: $0.cgImage, size: .zero) }
         }
         inflight[key] = task
         let image = await task.value
@@ -177,15 +214,22 @@ final class ArtworkCache {
         return image
     }
 
-    func cachedPalette(_ path: String) -> [RGB]? { palettes[ChapterID.file(path)] }
+    func cachedPalette(_ path: String) -> [RGB]? { palettes[RemoteTrackID.isRemote(path) ? path : ChapterID.file(path)] }
 
     func palette(_ path: String) async -> [RGB]? {
-        let path = ChapterID.file(path)
+        let path = RemoteTrackID.isRemote(path) ? path : ChapterID.file(path)
         if let palette = palettes[path] { return palette }
         if isMissing(path) { return nil }
         // The player starting a track and the backdrop appearing both ask at once.
         if let task = inflightPalettes[path] { return await task.value }
-        let task = Task<[RGB]?, Never> { await MetadataReader.palette(path: path) }
+        let remote = RemoteTrackID.isRemote(path) ? remoteMetadata?(path) : nil
+        let task = Task<[RGB]?, Never> {
+            if RemoteTrackID.isRemote(path) {
+                guard let url = remote?.artworkURL else { return nil }
+                return await MetadataReader.palette(url: url, headers: remote?.artworkHeaders ?? [:])
+            }
+            return await MetadataReader.palette(path: path)
+        }
         inflightPalettes[path] = task
         let palette = await task.value
         inflightPalettes[path] = nil

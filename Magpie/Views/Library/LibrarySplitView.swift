@@ -37,9 +37,16 @@ final class LibrarySplitController: NSSplitViewController {
     private static let sidebarCollapsedKey = "sidebarCollapsed"
     private static let lyricsShownKey = "lyricsShown"
 
-    init(library: LibraryStore, player: PlayerEngine, ui: AppState) {
+    init(library: LibraryStore, player: PlayerEngine, sources: ResolverPluginManager, radio: RadioCoordinator, ui: AppState) {
         func host(_ view: some View) -> NSViewController {
-            let host = NSHostingController(rootView: view.environment(library).environment(player).environment(ui))
+            let host = NSHostingController(
+                rootView: view
+                    .environment(library)
+                    .environment(player)
+                    .environment(sources)
+                    .environment(radio)
+                    .environment(ui)
+            )
             host.sizingOptions = []
             // The window's toolbar is AppKit's; nothing in here adds to it.
             host.sceneBridgingOptions = []
