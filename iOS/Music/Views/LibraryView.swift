@@ -57,7 +57,7 @@ struct LibraryView: View {
             if !ids.contains(selection), let first = ids.first { selection = first }
             page = selection
         }
-        .background(Color(red: 0.04, green: 0.04, blue: 0.045).ignoresSafeArea())
+        .background(Color.page.ignoresSafeArea())
         .sheet(isPresented: $showDownloads) {
             DownloadsSheet()
                 .presentationDetents([.medium, .large])
@@ -170,7 +170,7 @@ private struct LibraryStatus: View {
                 if let (done, total) = library.reading {
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
                         .progressViewStyle(.linear)
-                        .tint(.white)
+                        .tint(.primary)
                         .scaleEffect(y: 0.6)
                         .transition(.opacity)
                 }
@@ -249,13 +249,13 @@ private struct SectionPicker: View {
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.horizontal, 10)
-                    .foregroundStyle(isSelected ? Color.white : Color.subdued)
+                    .foregroundStyle(isSelected ? Color.primary : Color.subdued)
                     .frame(maxWidth: fill ? .infinity : nil, minHeight: 34)
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(.white.opacity(0.16))
-                                .shadow(color: .black.opacity(0.25), radius: 5, y: 3)
+                                .fill(Color(light: .white, dark: .white.opacity(0.16)))
+                                .shadow(color: Color(light: .black.opacity(0.12), dark: .black.opacity(0.25)), radius: 5, y: 3)
                                 .matchedGeometryEffect(id: "indicator", in: ns)
                         }
                     }
@@ -461,7 +461,7 @@ private struct TrackRow: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
                             .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(isCurrent ? Color.highlight : .white)
+                            .foregroundStyle(isCurrent ? Color.highlight : .primary)
                         HStack(spacing: 5) {
                             DownloadBadge(track: track, size: 12)
                             Text(track.subtitle)
@@ -482,7 +482,7 @@ private struct TrackRow: View {
                 }
                 .frame(height: 64)
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
+                    Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
                 }
             }
             .contentShape(Rectangle())
@@ -510,7 +510,7 @@ private struct TrackCell: View {
             VStack(alignment: .leading, spacing: 8) {
                 Artwork(track.cover(520), cornerRadius: 14)
                     .aspectRatio(1, contentMode: .fit)
-                    .shadow(color: .black.opacity(0.35), radius: 12, y: 10)
+                    .shadow(color: Color(light: .black.opacity(0.16), dark: .black.opacity(0.35)), radius: 12, y: 10)
                     .overlay(alignment: .bottomTrailing) {
                         if isCurrent {
                             LevelBars(isPlaying: player.isPlaying, color: .highlight, barWidth: 2.5, maxHeight: 13)
@@ -523,7 +523,7 @@ private struct TrackCell: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(track.title)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isCurrent ? Color.highlight : .white)
+                        .foregroundStyle(isCurrent ? Color.highlight : .primary)
                     HStack(spacing: 5) {
                         DownloadBadge(track: track, size: 12)
                         Text(track.artist.isEmpty ? " " : track.artist)   // keeps cells the same height

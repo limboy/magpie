@@ -20,7 +20,7 @@ struct WelcomeView: View {
             } label: {
                 Text("Choose Folder")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(Color(light: .white, dark: .black))
                     .padding(.horizontal, 28)
                     .frame(minHeight: 50)
                     .background(Capsule().fill(Color.highlight))

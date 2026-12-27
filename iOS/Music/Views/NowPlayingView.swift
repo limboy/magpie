@@ -55,8 +55,11 @@ struct NowPlayingView: View {
                 QueueSheet()
                     .presentationDetents([.medium, .large])
                     .presentationBackground(.ultraThinMaterial)
+                    .preferredColorScheme(.dark)
             }
             .radioAlert(enabled: !showQueue)
+            // Dark whatever the phone is set to: it's all drawn on darkened cover art.
+            .environment(\.colorScheme, .dark)
         } else {
             Color.black.onAppear { dismiss() }
         }

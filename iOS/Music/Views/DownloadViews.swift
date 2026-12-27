@@ -23,10 +23,10 @@ struct DownloadBadge: View {
                     .accessibilityLabel("Downloading from iCloud")
             case .downloading(let p?):
                 ZStack {
-                    Circle().stroke(.white.opacity(0.18), lineWidth: 2)
+                    Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2)
                     Circle()
                         .trim(from: 0, to: max(0.03, p))
-                        .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .stroke(Color.primary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                         .animation(.linear(duration: 0.2), value: p)
                 }

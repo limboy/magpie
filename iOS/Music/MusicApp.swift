@@ -43,8 +43,7 @@ struct MusicApp: App {
                 .environment(lyrics)
                 .environment(downloads)
                 .environment(connectivity)
-                .preferredColorScheme(.dark)
-                .tint(.white)
+                .tint(.primary)
         }
     }
 }
@@ -71,8 +70,14 @@ struct RootView: View {
             .animation(.spring(duration: 0.5, bounce: 0.2), value: player.current == nil)
             .radioAlert(enabled: !showPlayer)
             .fullScreenCover(isPresented: $showPlayer) {
-                NowPlayingView()
-                    .navigationTransition(.zoom(sourceID: "nowPlaying", in: transition))
+                // The stack is only for the toolbar's color scheme, which makes the status bar light on the dark
+                // player. A preferred color scheme would too, but also darken the mini player it zooms back into.
+                NavigationStack {
+                    NowPlayingView()
+                        .toolbarVisibility(.hidden, for: .navigationBar)
+                        .toolbarColorScheme(.dark, for: .navigationBar)
+                }
+                .navigationTransition(.zoom(sourceID: "nowPlaying", in: transition))
             }
             // Also runs at launch. Music may have been added on another device since the last look.
             .task(id: scenePhase) {

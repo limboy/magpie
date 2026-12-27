@@ -20,7 +20,7 @@ struct MiniPlayer: View {
                                 Text(track.artist)
                             }
                             .font(.system(size: 13))
-                            .foregroundStyle(Color(white: 0.64))
+                            .foregroundStyle(Color.subdued)
                         }
                         .lineLimit(1)
                         .id(track.id)

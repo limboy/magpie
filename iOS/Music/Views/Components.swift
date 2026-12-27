@@ -2,8 +2,15 @@ import SwiftUI
 
 extension Color {
     /// Marks what's playing and what can be pressed.
-    static let highlight = Color(red: 1.00, green: 0.48, blue: 0.35)   // #FF7A59
-    static let subdued = Color(white: 0.64)
+    static let highlight = Color("AccentColor")
+    static let subdued = Color(light: Color(white: 0.42), dark: Color(white: 0.64))
+    /// Behind the library.
+    static let page = Color(light: .white, dark: Color(red: 0.04, green: 0.04, blue: 0.045))
+
+    init(light: Color, dark: Color) {
+        let (light, dark) = (UIColor(light), UIColor(dark))
+        self.init(uiColor: UIColor { $0.userInterfaceStyle == .dark ? dark : light })
+    }
 }
 
 /// Square cover art that never changes layout while loading.
@@ -20,7 +27,7 @@ struct Artwork: View {
 
     var body: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.06))
+            .fill(Color.primary.opacity(0.06))
             .overlay {
                 if let image {
                     Image(uiImage: image)
@@ -30,13 +37,13 @@ struct Artwork: View {
                 } else {
                     Image(systemName: "music.note")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.25))
+                        .foregroundStyle(Color.primary.opacity(0.25))
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
             }
             .task(id: cover) {
                 if let hit = ImageCache.shared.cached(cover) { image = hit; return }
