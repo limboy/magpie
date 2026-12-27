@@ -183,6 +183,92 @@ final class LibraryStore {
         }
     }
 
+    struct DownloadTarget: Identifiable, Hashable {
+        let folder: URL
+        let collectionID: UUID?
+        let title: String
+        let depth: Int
+
+        var id: String { folder.path }
+    }
+
+    struct DownloadTargetGroup: Identifiable, Hashable {
+        let id: UUID
+        let name: String
+        let targets: [DownloadTarget]
+    }
+
+    /// Available download folders grouped by collection, including watched subfolders.
+    func downloadTargetGroups() -> [DownloadTargetGroup] {
+        let fm = FileManager.default
+        func existingDir(_ path: String) -> URL? {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        var groups: [DownloadTargetGroup] = []
+        for col in collections {
+            var targets: [DownloadTarget] = []
+            var seen = Set<String>()
+
+            func appendIfValid(_ path: String, title: String, depth: Int) {
+                guard let dir = existingDir(path), seen.insert(dir.path).inserted else { return }
+                targets.append(DownloadTarget(folder: dir, collectionID: col.id, title: title, depth: depth))
+            }
+
+            func walk(_ nodes: [FolderNode], depth: Int) {
+                for node in nodes {
+                    appendIfValid(node.path, title: node.name, depth: depth)
+                    walk(node.children, depth: depth + 1)
+                }
+            }
+
+            let tree = folderTrees[col.id] ?? []
+            if col.folders.count == 1 {
+                appendIfValid(col.folders[0], title: col.name, depth: 0)
+                walk(tree, depth: 1)
+            } else if !col.folders.isEmpty {
+                walk(tree, depth: 0)
+                for folder in col.folders {
+                    appendIfValid(folder, title: (folder as NSString).lastPathComponent, depth: 0)
+                }
+            } else if let item = col.items.first {
+                let dirPath = (ChapterID.file(item) as NSString).deletingLastPathComponent
+                appendIfValid(dirPath, title: col.name, depth: 0)
+            }
+
+            if !targets.isEmpty {
+                groups.append(DownloadTargetGroup(id: col.id, name: col.name, targets: targets))
+            }
+        }
+        return groups
+    }
+
+    func downloadTarget(for url: URL) -> DownloadTarget {
+        let dir = url.standardizedFileURL
+        let path = dir.path
+        let owner = collections.first { col in
+            col.folders.contains { folder in
+                let normalized = URL(fileURLWithPath: folder).standardizedFileURL.path
+                return path == normalized || path.hasPrefix(normalized + "/")
+            }
+        }?.id
+        return DownloadTarget(folder: dir, collectionID: owner, title: dir.lastPathComponent, depth: 0)
+    }
+
+    func presentChooseDownloadFolder(initial: URL? = nil) -> DownloadTarget? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = initial
+        panel.prompt = "Select"
+        panel.message = "Choose a folder to save downloaded songs into"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return downloadTarget(for: url)
+    }
+
     /// Destination folder for saving a remote radio track into the currently active folder/collection.
     func currentDownloadTarget(fallbackSeedPath: String? = nil) -> (folder: URL, collectionID: UUID?)? {
         let fm = FileManager.default

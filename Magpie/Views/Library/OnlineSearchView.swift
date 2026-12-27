@@ -17,6 +17,7 @@ struct OnlineSearchView: View {
 
     @State private var hoveredID: String?
     @State private var playTask: Task<Void, Never>?
+    @State private var customTarget: LibraryStore.DownloadTarget?
 
     private var activeSource: MusicSource {
         search.selectedSource(from: sources)
@@ -26,6 +27,17 @@ struct OnlineSearchView: View {
         search.availableSources(from: sources)
     }
 
+    private var activeTarget: LibraryStore.DownloadTarget? {
+        if let customTarget { return customTarget }
+        guard let current = library.currentDownloadTarget(fallbackSeedPath: radio.primarySeedPath) else { return nil }
+        return LibraryStore.DownloadTarget(
+            folder: current.folder,
+            collectionID: current.collectionID,
+            title: current.folder.lastPathComponent,
+            depth: 0
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -33,30 +45,16 @@ struct OnlineSearchView: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onChange(of: library.listSelection) { customTarget = nil }
         .onDisappear { playTask?.cancel() }
     }
 
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             sourcePicker
-
-            if let folderName = radio.currentDownloadFolderName {
-                HStack(spacing: 4) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 11))
-                    Text("Save to \(folderName)")
-                        .font(.system(size: 11))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.secondary)
-            } else {
-                Text("Select a folder to download")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-            }
+            folderPicker
 
             Spacer(minLength: 8)
 
@@ -76,6 +74,63 @@ struct OnlineSearchView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+
+    private var folderPicker: some View {
+        let groups = library.downloadTargetGroups()
+        let selectedPath = activeTarget?.folder.path
+        return Menu {
+            if groups.count == 1, let only = groups.first {
+                ForEach(only.targets) { target in
+                    folderMenuItem(target, isSelected: target.folder.path == selectedPath)
+                }
+            } else {
+                ForEach(groups) { group in
+                    Section(group.name) {
+                        ForEach(group.targets) { target in
+                            folderMenuItem(target, isSelected: target.folder.path == selectedPath)
+                        }
+                    }
+                }
+            }
+            if !groups.isEmpty { Divider() }
+            Button("Choose Folder…") {
+                if let picked = library.presentChooseDownloadFolder(initial: activeTarget?.folder) {
+                    customTarget = picked
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .font(.system(size: 10, weight: .medium))
+                Text(activeTarget.map { "Save to \($0.folder.lastPathComponent)" } ?? "Choose Folder…")
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(activeTarget == nil ? Color.orange : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.quaternary.opacity(0.7), in: .capsule)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func folderMenuItem(_ target: LibraryStore.DownloadTarget, isSelected: Bool) -> some View {
+        let indent = String(repeating: "  ", count: target.depth)
+        Button {
+            customTarget = target
+        } label: {
+            if isSelected {
+                Label("\(indent)\(target.title)", systemImage: "checkmark")
+            } else {
+                Text("\(indent)\(target.title)")
+            }
+        }
     }
 
     private var sourcePicker: some View {
@@ -199,7 +254,7 @@ struct OnlineSearchView: View {
         let isLoadingThis = isCurrent && player.loadState.isLoading
         let isPlayingThis = isCurrent && player.isPlaying
         let isHovered = hoveredID == meta.id
-        let canDownload = radio.canDownloadToCurrentFolder(meta)
+        let canDownload = radio.downloader.canDownload(meta) && activeTarget != nil
 
         return HStack(spacing: 12) {
             Button {
@@ -289,10 +344,10 @@ struct OnlineSearchView: View {
                 Button("Show Downloaded File in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
-            } else if canDownload {
-                let label = radio.currentDownloadFolderName.map { "Download to \"\($0)\"" } ?? "Download"
+            } else if canDownload, let target = activeTarget {
+                let label = "Download to \"\(target.folder.lastPathComponent)\""
                 Button(label) {
-                    radio.downloadToCurrentFolder(meta)
+                    download(meta)
                 }
                 .disabled(downloadState == .downloading)
             }
@@ -312,7 +367,7 @@ struct OnlineSearchView: View {
         canDownload: Bool,
         isHovered: Bool
     ) -> some View {
-        let folderName = radio.currentDownloadFolderName
+        let folderName = activeTarget?.folder.lastPathComponent
         switch state {
         case .downloading:
             ProgressView()
@@ -332,7 +387,7 @@ struct OnlineSearchView: View {
 
         case .failed(let message):
             Button {
-                radio.downloadToCurrentFolder(meta)
+                download(meta)
             } label: {
                 downloadIcon("exclamationmark.arrow.circlepath")
                     .foregroundStyle(.orange)
@@ -343,7 +398,7 @@ struct OnlineSearchView: View {
 
         case .idle:
             Button {
-                radio.downloadToCurrentFolder(meta)
+                download(meta)
             } label: {
                 downloadIcon("arrow.down.circle")
                     .foregroundStyle(isHovered ? .primary : .secondary)
@@ -355,9 +410,14 @@ struct OnlineSearchView: View {
                     ? (folderName.map { "Download to \"\($0)\"" } ?? "Download to Current Folder")
                     : (meta.isPreview
                         ? "Preview clips cannot be downloaded"
-                        : "Select a folder or collection to download")
+                        : "Choose a folder to download")
             )
         }
+    }
+
+    private func download(_ meta: RemoteTrackMeta) {
+        guard let target = activeTarget else { return }
+        radio.download(meta, to: target.folder, collectionID: target.collectionID)
     }
 
     private func downloadIcon(_ symbol: String) -> some View {

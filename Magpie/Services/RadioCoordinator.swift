@@ -28,14 +28,18 @@ final class RadioCoordinator {
 
     func downloadToCurrentFolder(_ meta: RemoteTrackMeta) {
         guard let target = library.currentDownloadTarget(fallbackSeedPath: primarySeedPath) else { return }
+        download(meta, to: target.folder, collectionID: target.collectionID)
+    }
+
+    func download(_ meta: RemoteTrackMeta, to folder: URL, collectionID: UUID?) {
         let library = self.library
         downloader.download(
             meta: meta,
-            to: target.folder,
+            to: folder,
             resolvers: player.resolvers,
             sources: sources
         ) { savedURL in
-            if let collectionID = target.collectionID {
+            if let collectionID {
                 await library.add([savedURL], to: collectionID)
             } else {
                 await library.refresh()
