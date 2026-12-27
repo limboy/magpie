@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Observation
 import os
@@ -137,8 +138,9 @@ final class TrackDownloader {
         let downloadedFile: URL
         if meta.resolverID == "youtube-music" {
             downloadedFile = try await downloadYouTubeMusic(
-                videoID: meta.externalID,
+                meta: meta,
                 tempDir: tempDir,
+                resolvers: resolvers,
                 cookiesFromBrowser: cookiesFromBrowser
             )
         } else {
@@ -149,14 +151,25 @@ final class TrackDownloader {
             downloadedFile = try await downloadStream(stream, tempDir: tempDir)
         }
 
-        // Embed clean title/artist/album + cover artwork via ffmpeg lossless remux when available.
+        // Embed clean title/artist/album + cover artwork via ffmpeg lossless remux when available,
+        // or AVFoundation, which can do the same for m4a only.
         let artworkFile = await downloadArtwork(meta: meta, tempDir: tempDir)
-        let finalSource = await remuxWithMetadata(
+        var finalSource = downloadedFile
+        if let tagged = await remuxWithMetadata(
             input: downloadedFile,
             artwork: artworkFile,
             track: meta.track,
             tempDir: tempDir
-        ) ?? downloadedFile
+        ) {
+            finalSource = tagged
+        } else if let tagged = await exportWithMetadata(
+            input: downloadedFile,
+            artwork: artworkFile,
+            track: meta.track,
+            tempDir: tempDir
+        ) {
+            finalSource = tagged
+        }
 
         let ext = finalSource.pathExtension.isEmpty ? "m4a" : finalSource.pathExtension.lowercased()
         let baseName = sanitizedBaseName(for: meta.track)
@@ -165,7 +178,40 @@ final class TrackDownloader {
         return destination
     }
 
+    /// Saves the stream used for playback, or leaves it to yt-dlp (when installed) if that doesn't work.
     nonisolated private static func downloadYouTubeMusic(
+        meta: RemoteTrackMeta,
+        tempDir: URL,
+        resolvers: ResolverRegistry,
+        cookiesFromBrowser: String
+    ) async throws -> URL {
+        var failure: Error?
+        // A cached URL may have stopped working, e.g. after changing networks.
+        for forceRefresh in [false, true] {
+            let stream: ResolvedStream
+            do {
+                stream = try await resolvers.resolveStream(for: meta, forceRefresh: forceRefresh)
+            } catch {
+                try Task.checkCancellation()
+                failure = error
+                break
+            }
+            do {
+                return try await downloadStream(stream, tempDir: tempDir)
+            } catch {
+                try Task.checkCancellation()
+                failure = error
+            }
+        }
+        if findExecutable("yt-dlp") == nil, let failure { throw failure }
+        return try await downloadWithYtDlp(
+            videoID: meta.externalID,
+            tempDir: tempDir,
+            cookiesFromBrowser: cookiesFromBrowser
+        )
+    }
+
+    nonisolated private static func downloadWithYtDlp(
         videoID: String,
         tempDir: URL,
         cookiesFromBrowser: String
@@ -212,6 +258,7 @@ final class TrackDownloader {
             || stream.url.absoluteString.contains("hls_playlist")
 
         if isHLS {
+            if let packed = try await downloadPackedAudio(stream, tempDir: tempDir) { return packed }
             guard let ffmpeg = findExecutable("ffmpeg") else {
                 throw TrackDownloadError.commandMissing("ffmpeg")
             }
@@ -244,6 +291,82 @@ final class TrackDownloader {
         let destination = tempDir.appendingPathComponent("audio.\(ext)")
         try FileManager.default.moveItem(at: tempFile, to: destination)
         return destination
+    }
+
+    /// Joins an HLS stream of plain AAC segments into an m4a, no ffmpeg needed.
+    /// Returns nil for any other kind of playlist.
+    nonisolated private static func downloadPackedAudio(_ stream: ResolvedStream, tempDir: URL) async throws -> URL? {
+        @Sendable func fetch(_ url: URL) async throws -> Data {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 30
+            for (key, value) in stream.headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                throw TrackDownloadError.downloadFailed("Source returned an error while downloading (HTTP \(status)).")
+            }
+            return data
+        }
+
+        let lines = String(decoding: try await fetch(stream.url), as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        // Encrypted, fragmented MP4, partial, live and master playlists are left to ffmpeg.
+        let unsupported = ["#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-STREAM-INF"]
+        guard lines.contains("#EXT-X-ENDLIST"),
+              !lines.contains(where: { line in unsupported.contains(where: line.hasPrefix) }) else { return nil }
+        let segments = lines.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            .compactMap { URL(string: $0, relativeTo: stream.url) }
+        guard !segments.isEmpty else { return nil }
+
+        let joined = tempDir.appendingPathComponent("segments.aac")
+        try Data().write(to: joined)
+        let handle = try FileHandle(forWritingTo: joined)
+        defer { try? handle.close() }
+        let batchSize = 6
+        for start in stride(from: 0, to: segments.count, by: batchSize) {
+            let batch = segments[start..<min(start + batchSize, segments.count)]
+            let parts = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                for (index, url) in zip(batch.indices, batch) {
+                    group.addTask {
+                        // One hiccup shouldn't cost the whole song.
+                        do { return (index, try await fetch(url)) } catch {
+                            try Task.checkCancellation()
+                            return (index, try await fetch(url))
+                        }
+                    }
+                }
+                var parts: [Int: Data] = [:]
+                for try await (index, data) in group { parts[index] = data }
+                return parts
+            }
+            for index in batch.indices {
+                guard let audio = parts[index].flatMap(adtsAudio(in:)) else { return nil }
+                try handle.write(contentsOf: audio)
+            }
+        }
+
+        guard let session = AVAssetExportSession(
+            asset: AVURLAsset(url: joined),
+            presetName: AVAssetExportPresetPassthrough
+        ) else { return nil }
+        let output = tempDir.appendingPathComponent("audio.m4a")
+        try await session.export(to: output, as: .m4a)
+        return output
+    }
+
+    /// The AAC frames of a segment without the ID3 tags in front; nil if it holds anything else.
+    nonisolated static func adtsAudio(in segment: Data) -> Data? {
+        var rest = segment[...]
+        while rest.count >= 10, rest.starts(with: Data("ID3".utf8)) {
+            let size = rest.dropFirst(6).prefix(4).reduce(0) { $0 << 7 | Int($1 & 0x7F) }
+            rest = rest.dropFirst(10 + size)
+        }
+        let head = Array(rest.prefix(2))
+        guard head.count == 2, head[0] == 0xFF, head[1] & 0xF6 == 0xF0 else { return nil }
+        return Data(rest)
     }
 
     nonisolated private static func downloadArtwork(meta: RemoteTrackMeta, tempDir: URL) async -> URL? {
@@ -316,6 +439,58 @@ final class TrackDownloader {
             return withArt
         }
         return await runRemux(includeArtwork: false)
+    }
+
+    /// `remuxWithMetadata` for Macs without ffmpeg, m4a only.
+    nonisolated static func exportWithMetadata(
+        input: URL,
+        artwork: URL?,
+        track: Track,
+        tempDir: URL
+    ) async -> URL? {
+        guard input.pathExtension.lowercased() == "m4a" else { return nil }
+        let asset = AVURLAsset(url: input)
+        guard let duration = try? await asset.load(.duration),
+              let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            return nil
+        }
+        // AVFoundation reads YouTube's files as twice as long as they are.
+        if track.duration > 0, (1.9...2.1).contains(duration.seconds / track.duration) {
+            session.timeRange = CMTimeRange(
+                start: .zero,
+                duration: CMTimeMultiplyByRatio(duration, multiplier: 1, divisor: 2)
+            )
+        }
+
+        var metadata: [AVMetadataItem] = []
+        let texts: [(AVMetadataIdentifier, String)] = [
+            (.commonIdentifierTitle, track.title),
+            (.commonIdentifierArtist, track.artist),
+            (.commonIdentifierAlbumName, track.album),
+        ]
+        for (identifier, text) in texts where !text.isEmpty {
+            let item = AVMutableMetadataItem()
+            item.identifier = identifier
+            item.value = text as NSString
+            item.extendedLanguageTag = "und"
+            metadata.append(item)
+        }
+        if let artwork, let data = try? Data(contentsOf: artwork) {
+            let item = AVMutableMetadataItem()
+            item.identifier = .commonIdentifierArtwork
+            item.dataType = (artwork.pathExtension == "png" ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
+            item.value = data as NSData
+            metadata.append(item)
+        }
+        session.metadata = metadata
+
+        let output = tempDir.appendingPathComponent("tagged-native.m4a")
+        do {
+            try await session.export(to: output, as: .m4a)
+            return output
+        } catch {
+            return nil
+        }
     }
 
     // MARK: Helpers

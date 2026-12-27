@@ -81,6 +81,8 @@ nonisolated struct PluginManifest: Codable, Hashable, Sendable {
     var main: String
     var description: String?
     var permissions: Permissions
+    /// Commands from `permissions.process` the plugin can do without.
+    var optionalCommands: [String]
     var requestHeaders: [RequestHeaderRule]
     var settings: [SettingField]
 
@@ -91,6 +93,7 @@ nonisolated struct PluginManifest: Codable, Hashable, Sendable {
         main: String = "index.js",
         description: String? = nil,
         permissions: Permissions = Permissions(),
+        optionalCommands: [String] = [],
         requestHeaders: [RequestHeaderRule] = [],
         settings: [SettingField] = []
     ) {
@@ -100,6 +103,7 @@ nonisolated struct PluginManifest: Codable, Hashable, Sendable {
         self.main = main
         self.description = description
         self.permissions = permissions
+        self.optionalCommands = optionalCommands
         self.requestHeaders = requestHeaders
         self.settings = settings
     }
@@ -112,6 +116,7 @@ nonisolated struct PluginManifest: Codable, Hashable, Sendable {
         main = try container.decodeIfPresent(String.self, forKey: .main) ?? "index.js"
         description = try container.decodeIfPresent(String.self, forKey: .description)
         permissions = try container.decodeIfPresent(Permissions.self, forKey: .permissions) ?? Permissions()
+        optionalCommands = try container.decodeIfPresent([String].self, forKey: .optionalCommands) ?? []
         requestHeaders = try container.decodeIfPresent([RequestHeaderRule].self, forKey: .requestHeaders) ?? []
         settings = try container.decodeIfPresent([SettingField].self, forKey: .settings) ?? []
     }

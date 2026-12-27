@@ -51,7 +51,8 @@ nonisolated final class JSPluginResolver: TrackResolver, @unchecked Sendable {
         ]
         let argData = try JSONSerialization.data(withJSONObject: payload)
         let argJSON = String(data: argData, encoding: .utf8) ?? "{}"
-        let responseJSON = try await runtime.call(function: "stream", argumentJSON: argJSON, timeout: 20)
+        // Long enough for a source to retry and then fall back to a command, which gets 20 s itself.
+        let responseJSON = try await runtime.call(function: "stream", argumentJSON: argJSON, timeout: 35)
         return try parseStreamResult(responseJSON)
     }
 

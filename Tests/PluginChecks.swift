@@ -260,6 +260,28 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         let offArtist = try? await AVMetadataItem.metadataItems(from: offMeta, filteredByIdentifier: .commonIdentifierArtist).first?.load(.stringValue)
         precondition(offPlayable && abs(offDur.seconds - 3.0) < 0.25)
         precondition(offTitle == "Yellow" && offArtist == "Coldplay", "Expected embedded tags, got title=\(offTitle ?? "nil") artist=\(offArtist ?? "nil")")
+
+        // HLS segments lose their ID3 tags; anything but AAC is refused
+        let id3 = Data("ID3".utf8) + Data([3, 0, 0, 0, 0, 0, 2, 7, 7])
+        let frames = Data([0xFF, 0xF1, 0x50, 0x80])
+        precondition(TrackDownloader.adtsAudio(in: id3 + id3 + frames) == frames)
+        precondition(TrackDownloader.adtsAudio(in: frames) == frames)
+        precondition(TrackDownloader.adtsAudio(in: Data([0x47, 0x40, 0x00])) == nil && TrackDownloader.adtsAudio(in: id3) == nil)
+
+        // Tagging without ffmpeg, including the halving of files that claim twice their length
+        let sampleURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        for (claimed, expected) in [(3.0, 3.0), (1.5, 1.5)] {
+            let track = Track(path: "", title: "Yellow", artist: "Coldplay", album: "Parachutes", duration: claimed, chapters: [])
+            guard let tagged = await TrackDownloader.exportWithMetadata(input: sampleURL, artwork: nil, track: track, tempDir: tempDir) else {
+                preconditionFailure("Expected AVFoundation to tag the sample")
+            }
+            let taggedAsset = AVURLAsset(url: tagged)
+            let (taggedDur, taggedMeta) = try await taggedAsset.load(.duration, .commonMetadata)
+            let taggedTitle = try? await AVMetadataItem.metadataItems(from: taggedMeta, filteredByIdentifier: .commonIdentifierTitle).first?.load(.stringValue)
+            precondition(taggedTitle == "Yellow" && abs(taggedDur.seconds - expected) < 0.25,
+                         "Unexpected native tagging result: \(taggedTitle ?? "nil") \(taggedDur.seconds)s")
+            try FileManager.default.removeItem(at: tagged)
+        }
         print("Subsonic JS plugin + StreamProxyServer + TrackDownloader (with embedded tags) checks passed")
 
         // 3. Sandbox security tests: blocked host, blocked redirect, process permission gating, MyGo payload compat, storage
@@ -390,6 +412,11 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
                      "Unexpected bundled sources: \(sourceIDs)")
         precondition(TrackDownloader.sanitizedBaseName(for: Track(path: "", title: "A/B:C", artist: "Artist?", album: "", duration: 0, chapters: [])) == "Artist? - A B C")
 
+        // yt-dlp is only a fallback, so its absence must not be reported as missing
+        let ytManifest = try ResolverPluginManager.loadManifest(in: sourcesDir.appendingPathComponent("youtube-music"))
+        precondition(ytManifest.optionalCommands == ["yt-dlp"])
+        precondition(manager.availableSources.first(where: { $0.id == "youtube-music" })?.missingDependency == nil)
+
         // Preview clips (e.g. NetEase VIP trials) must not be downloadable
         let previewMeta = RemoteTrackMeta(
             resolverID: "netease",
@@ -460,6 +487,35 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
                 }
                 precondition(nePlayed, "Expected at least one playable NetEase stream")
             }
+
+            // Live test YouTube Music without yt-dlp: commands are denied here
+            let nativeRuntime = try JSPluginRuntime(
+                manifest: ytManifest,
+                directoryURL: sourcesDir.appendingPathComponent("youtube-music"),
+                initialState: PluginStateRecord(enabled: true, allowProcess: false)
+            )
+            defer { nativeRuntime.invalidate() }
+            let nativeRegistry = ResolverRegistry()
+            await nativeRegistry.register(JSPluginResolver(runtime: nativeRuntime))
+            let nativeMatches = try await JSPluginResolver(runtime: nativeRuntime).search(TrackCandidate(title: "Yellow", artist: "Coldplay"))
+            precondition(!nativeMatches.isEmpty, "Expected YouTube Music search results without yt-dlp")
+            let nativeMeta = RemoteTrackMeta(resolverID: "youtube-music", match: nativeMatches[0])
+            let nativeStream = try await nativeRegistry.resolveStream(for: nativeMeta)
+            let nativeAsset = AVURLAsset(url: try await proxy.register(nativeStream))
+            let (nativePlayable, nativeDur) = try await nativeAsset.load(.isPlayable, .duration)
+            precondition(nativePlayable && abs(nativeDur.seconds - nativeMeta.track.duration) < 5,
+                         "Unexpected native stream length: \(nativeDur.seconds)s")
+            let nativeFolder = tempDir.appendingPathComponent("native-downloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: nativeFolder, withIntermediateDirectories: true)
+            let nativeSaved = try await TrackDownloader.performDownload(
+                meta: nativeMeta,
+                destinationFolder: nativeFolder,
+                resolvers: nativeRegistry
+            )
+            let nativeSavedDur = try await AVURLAsset(url: nativeSaved).load(.duration)
+            precondition(abs(nativeSavedDur.seconds - nativeMeta.track.duration) < 5,
+                         "Unexpected native download length: \(nativeSavedDur.seconds)s")
+            print("Live YouTube Music without yt-dlp OK: \(nativeSaved.lastPathComponent) (stream \(Int(nativeDur.seconds))s, file \(Int(nativeSavedDur.seconds))s)")
 
             // Live test YouTube Music (including 胡德夫 native radio)
             manager.selectSource("youtube-music")

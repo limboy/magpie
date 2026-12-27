@@ -1,4 +1,8 @@
 var USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var VISION_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+// Ties player requests to an earlier visit; without it YouTube asks to sign in.
+var visitorData = null;
 
 function parseDurationSeconds(text) {
   if (!text) return 0;
@@ -183,7 +187,11 @@ async function innerTubePost(endpoint, body, preferCJK) {
     }, body))
   });
   if (!res.ok) throw new Error("YouTube Music HTTP " + res.status);
-  return await res.json();
+  var json = await res.json();
+  if (!visitorData) {
+    visitorData = (json && json.responseContext && json.responseContext.visitorData) || null;
+  }
+  return json;
 }
 
 async function searchInnerTube(query) {
@@ -344,13 +352,24 @@ export async function recommend(params) {
   return { tracks: merged };
 }
 
+// Resolves to null when yt-dlp isn't installed: it's only a fallback.
+async function runYtDlp(args) {
+  try {
+    return await host.spawn("yt-dlp", args);
+  } catch (err) {
+    if (/command not found/i.test(err && err.message ? err.message : String(err))) return null;
+    throw err;
+  }
+}
+
 async function searchWithYtDlp(query) {
-  var result = await host.spawn("yt-dlp", [
+  var result = await runYtDlp([
     "--no-warnings",
     "--flat-playlist",
     "--dump-single-json",
     "ytsearch6:" + query
   ]);
+  if (!result) return null;
   if (result.status !== 0) {
     throw new Error((result.stderr || "yt-dlp search failed").trim());
   }
@@ -374,18 +393,108 @@ async function searchWithYtDlp(query) {
 export async function search(params) {
   var query = (params.query || "").trim();
   if (!query) return { tracks: [] };
+  var failure = null;
   try {
     var tracks = await searchInnerTube(query);
     if (tracks.length > 0) return { tracks: tracks };
-  } catch (_) {}
+  } catch (err) {
+    failure = err;
+  }
   var fallback = await searchWithYtDlp(query);
-  return { tracks: fallback };
+  if (!fallback && failure) throw failure;
+  return { tracks: fallback || [] };
 }
 
-export async function stream(params) {
-  var videoId = String(params.id || "").trim();
-  if (!videoId) throw new Error("Missing YouTube video id");
+function sleep(ms) {
+  return new Promise(function(resolve) { setTimeout(resolve, ms); });
+}
 
+// Asks as YouTube's visionOS app, whose stream URLs need no JavaScript deciphering.
+async function fetchPlayer(videoId) {
+  if (!visitorData) {
+    try { await innerTubePost("next", { videoId: videoId }, false); } catch (_) {}
+  }
+  var client = {
+    clientName: "VISIONOS",
+    clientVersion: "1.02",
+    deviceMake: "Apple",
+    deviceModel: "RealityDevice17,1",
+    osName: "visionOS",
+    osVersion: "26.5.23O471",
+    hl: "en",
+    gl: "US",
+    userAgent: VISION_USER_AGENT
+  };
+  var headers = {
+    "Content-Type": "application/json",
+    "Origin": "https://www.youtube.com",
+    "User-Agent": VISION_USER_AGENT,
+    "X-YouTube-Client-Name": "101",
+    "X-YouTube-Client-Version": "1.02"
+  };
+  if (visitorData) {
+    client.visitorData = visitorData;
+    headers["X-Goog-Visitor-Id"] = visitorData;
+  }
+  var res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+    method: "POST",
+    headers: headers,
+    body: JSON.stringify({
+      context: { client: client },
+      videoId: videoId,
+      contentCheckOk: true,
+      racyCheckOk: true
+    })
+  });
+  if (!res.ok) throw new Error("YouTube HTTP " + res.status);
+  return await res.json();
+}
+
+// The audio-only rendition of an HLS manifest: 234 is 128 kbps AAC, 233 the low-bitrate version.
+function pickAudioRendition(manifest) {
+  var found = {};
+  manifest.split(/\r?\n/).forEach(function(line) {
+    if (line.indexOf("#EXT-X-MEDIA:") !== 0 || line.indexOf("TYPE=AUDIO") < 0) return;
+    var uri = line.match(/URI="([^"]+)"/);
+    var group = line.match(/GROUP-ID="([^"]+)"/);
+    if (!uri || !group) return;
+    // Dubbed videos list several languages per group; the original is the default.
+    if (!found[group[1]] || line.indexOf("DEFAULT=YES") >= 0) found[group[1]] = uri[1];
+  });
+  return found["234"] || found["233"] || null;
+}
+
+function pickAudioFile(formats) {
+  var itags = [140, 139];
+  for (var i = 0; i < itags.length; i++) {
+    var matches = formats.filter(function(f) { return f && f.itag === itags[i] && f.url; });
+    if (!matches.length) continue;
+    var original = matches.filter(function(f) { return f.audioTrack && f.audioTrack.audioIsDefault; });
+    return original[0] || matches[0];
+  }
+  return null;
+}
+
+async function streamFromPlayer(player) {
+  var data = player.streamingData || {};
+  // Renewed ten minutes early, so a song doesn't outlive its URL.
+  var expiresIn = Math.max(60, (Number(data.expiresInSeconds) || 3600) - 600);
+  var format = pickAudioFile(data.adaptiveFormats || []);
+  // HLS first: AVPlayer reports twice the real length for YouTube's plain m4a files, and YouTube
+  // sometimes refuses to serve more than their first megabyte.
+  if (data.hlsManifestUrl) {
+    try {
+      var res = await fetch(data.hlsManifestUrl);
+      var url = res.ok ? pickAudioRendition(await res.text()) : null;
+      if (url) return { url: url, type: "m3u8", expiresIn: expiresIn };
+    } catch (_) {}
+  }
+  if (format) return { url: format.url, type: "m4a", expiresIn: expiresIn };
+  throw new Error("This song has no playable audio.");
+}
+
+// Returns null when yt-dlp isn't installed.
+async function streamWithYtDlp(videoId) {
   var args = [
     "--no-playlist",
     "--no-warnings",
@@ -401,11 +510,14 @@ export async function stream(params) {
   }
   args.push("https://music.youtube.com/watch?v=" + encodeURIComponent(videoId));
 
-  var result = await host.spawn("yt-dlp", args);
+  var result = await runYtDlp(args);
+  if (!result) return null;
   if (result.status !== 0) {
     var err = (result.stderr || "").trim();
     if (/sign in to confirm/i.test(err)) {
-      throw new Error("YouTube requested sign-in. Choose Browser Cookies in Radio Settings.");
+      var signIn = new Error("YouTube requested sign-in. Choose Browser Cookies in Radio Settings.");
+      signIn.needsSignIn = true;
+      throw signIn;
     }
     throw new Error(err || "Unable to load YouTube Music audio stream.");
   }
@@ -428,4 +540,42 @@ export async function stream(params) {
     }
   }
   throw new Error("No playable audio stream returned by YouTube Music.");
+}
+
+export async function stream(params) {
+  var videoId = String(params.id || "").trim();
+  if (!videoId) throw new Error("Missing YouTube video id");
+
+  var triedYtDlp = false;
+  var signInFailure = null;
+  for (var attempt = 0; attempt < 4; attempt++) {
+    var failure;
+    var botCheck = false;
+    try {
+      var player = await fetchPlayer(videoId);
+      var status = player.playabilityStatus || {};
+      if (status.status === "OK") return await streamFromPlayer(player);
+      botCheck = status.status === "LOGIN_REQUIRED" && /\bbot\b/i.test(status.reason || "");
+      failure = new Error(botCheck
+        ? "YouTube is turning requests away right now. Try again in a moment."
+        : status.reason || "This song isn't available.");
+    } catch (err) {
+      failure = err;
+    }
+
+    // The bot check comes in short bursts, so it gets a second try before yt-dlp, which is slow to
+    // start. If that doesn't help either, keep trying a little longer.
+    if (!triedYtDlp && (!botCheck || attempt >= 1)) {
+      triedYtDlp = true;
+      try {
+        var fallback = await streamWithYtDlp(videoId);
+        if (fallback) return fallback;
+      } catch (err) {
+        if (err.needsSignIn) signInFailure = err;
+      }
+    }
+    if (!botCheck || attempt === 3) throw signInFailure || failure;
+    await sleep((attempt + 1) * 1000);
+    if (attempt >= 1) visitorData = null; // come back as someone new
+  }
 }

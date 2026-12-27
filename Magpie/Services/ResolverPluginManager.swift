@@ -354,11 +354,8 @@ final class ResolverPluginManager {
     }
 
     private static func missingDependency(for manifest: PluginManifest) -> String? {
-        for cmd in manifest.permissions.process where cmd != "*" && !cmd.contains("*") {
+        for cmd in manifest.permissions.process where !cmd.contains("*") && !manifest.optionalCommands.contains(cmd) {
             if !JSPluginRuntime.isCommandAvailable(cmd) {
-                if cmd == "yt-dlp" {
-                    return "Requires yt-dlp (install with: brew install yt-dlp)"
-                }
                 return "Requires \(cmd) to be installed"
             }
         }

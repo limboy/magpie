@@ -37,10 +37,12 @@ Songs already in your library play from your own files (you can turn this off). 
 | Source | Plays | Needs |
 | --- | --- | --- |
 | Apple Music Preview (default) | 30-second previews | Nothing |
-| YouTube Music | Full tracks | [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`) |
+| YouTube Music | Full tracks | Nothing; [yt-dlp](https://github.com/yt-dlp/yt-dlp) as an optional fallback |
 | NetEase Cloud Music (网易云音乐) | Full tracks | Nothing; a `MUSIC_U` cookie for VIP songs and lossless |
 
-**Check Connection** in Settings tests the selected source. Full tracks can be downloaded into the current folder; with `ffmpeg` installed, they're saved with tags and artwork. Previews can't be downloaded.
+**Check Connection** in Settings tests the selected source. Full tracks can be downloaded into the current folder. M4A files are saved with tags and artwork; MP3 and FLAC need `ffmpeg` for that. Previews can't be downloaded.
+
+YouTube Music relies on unofficial endpoints, which can change or stop working without notice. YouTube also turns some requests away with a bot check; Magpie retries, then uses `yt-dlp` if it's installed (`brew install yt-dlp`). If YouTube keeps asking to sign in, choose your browser under Browser Cookies in Settings so `yt-dlp` can use its cookies.
 
 ### Custom sources
 
@@ -73,6 +75,8 @@ bash scripts/check-radio.sh          # recommendations and track matching
 bash scripts/check-plugins.sh        # radio sources
 bash scripts/check-remote-stream.sh  # streaming
 ```
+
+`check-plugins.sh --live` also tests against the real YouTube Music and NetEase.
 
 ## Releasing
 

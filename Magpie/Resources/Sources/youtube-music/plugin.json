@@ -1,7 +1,7 @@
 {
   "id": "youtube-music",
   "name": "YouTube Music",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "index.js",
   "description": "Full tracks from YouTube Music",
   "permissions": {
@@ -15,12 +15,13 @@
     ],
     "process": ["yt-dlp"]
   },
+  "optionalCommands": ["yt-dlp"],
   "settings": [
     {
       "key": "cookiesFromBrowser",
       "label": "Browser Cookies",
       "type": "select",
-      "help": "Optional. Use browser cookies if YouTube asks to sign in.",
+      "help": "Optional, needs yt-dlp. Used if YouTube asks to sign in.",
       "options": [
         { "value": "", "label": "None" },
         { "value": "safari", "label": "Safari" },
