@@ -9,7 +9,7 @@ swiftc -swift-version 6 -default-isolation MainActor \
     -module-cache-path "$CHECK_DIR/modules" -parse-as-library \
     Magpie/Models/Chapter.swift Magpie/Models/Track.swift Magpie/Services/AudioFiles.swift \
     Magpie/Models/RemoteTrack.swift Magpie/Models/RadioModels.swift \
-    Magpie/Services/TrackDetails.swift Magpie/Services/TrackMatcher.swift \
+    Shared/SongMatcher.swift Magpie/Services/TrackDetails.swift Magpie/Services/TrackMatcher.swift \
     Magpie/Services/LocalLibraryResolver.swift Magpie/Services/GraphRadioRecommender.swift \
     Tests/RadioChecks.swift \
     -o "$CHECK_DIR/check"

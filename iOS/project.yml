@@ -17,6 +17,7 @@ targets:
     platform: iOS
     sources:
       - path: Music
+      - path: ../Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.limboy.music

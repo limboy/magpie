@@ -326,7 +326,7 @@ private struct LyricsPanel: View {
     }
 
     private func lyricList(_ l: Lyrics) -> some View {
-        let active = l.activeIndex(at: player.currentTime + 0.2)
+        let active = l.lines.activeIndex(at: player.currentTime + 0.2)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 Color.clear.frame(height: 120)

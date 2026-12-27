@@ -27,6 +27,7 @@ targets:
       - path: Magpie/Resources/Sources
         type: folder
         buildPhase: resources
+      - path: Shared
       # An Icon Composer icon; actool compiles it into the app icon.
       - path: assets/app.icon
         type: file

@@ -37,6 +37,8 @@ You need Xcode with the iOS 26 SDK, and an Apple ID to run on a device.
    Capabilities.
 3. Run the **Music** scheme and choose your music folder.
 
+Some of the code is in [`../Shared`](../Shared), which the Mac app uses too.
+
 The project is generated from `project.yml` by
 [XcodeGen](https://github.com/yonaskolb/XcodeGen). Run `xcodegen generate`
 after changing settings there or adding files; it overwrites changes made

@@ -446,7 +446,7 @@ final class RadioCoordinator {
         var remoteMetas: [RemoteTrackMeta] = []
 
         for (index, match) in diversified.enumerated() {
-            let key = TrackMatcher.dedupeKey(title: match.title, artist: match.artist)
+            let key = SongMatcher.key(title: match.title, artist: match.artist)
             seenKeys.insert(key)
 
             if preferLocal, let path = localPaths[index], existingQueueIDs.insert(path).inserted {
@@ -479,7 +479,7 @@ final class RadioCoordinator {
         var unique: [ResolverMatch] = []
         var seen = excludingKeys
         for match in matches {
-            let key = TrackMatcher.dedupeKey(title: match.title, artist: match.artist)
+            let key = SongMatcher.key(title: match.title, artist: match.artist)
             guard !key.isEmpty, seen.insert(key).inserted else { continue }
             unique.append(match)
         }
@@ -492,16 +492,16 @@ final class RadioCoordinator {
 
         while picked.count < limit, !remaining.isEmpty {
             let index = remaining.firstIndex { item in
-                let artist = TrackMatcher.normalizeArtist(item.artist)
+                let artist = SongMatcher.artist(item.artist)
                 return artistCounts[artist, default: 0] < maxPerArtist
                     && !recentArtists.suffix(2).contains(artist)
             } ?? remaining.firstIndex { item in
-                let artist = TrackMatcher.normalizeArtist(item.artist)
+                let artist = SongMatcher.artist(item.artist)
                 return artistCounts[artist, default: 0] < maxPerArtist
             } ?? 0
 
             let chosen = remaining.remove(at: index)
-            let artist = TrackMatcher.normalizeArtist(chosen.artist)
+            let artist = SongMatcher.artist(chosen.artist)
             picked.append(chosen)
             artistCounts[artist, default: 0] += 1
             recentArtists.append(artist)

@@ -96,7 +96,7 @@ private struct SyncedLyricsView: View {
     @State private var userScrolledAt: Date?
 
     var body: some View {
-        let active = activeIndex(at: player.currentTime + 0.2)
+        let active = lines.activeIndex(at: player.currentTime + 0.2)
         if isStatic {
             staticLines(active: active)
         } else {
@@ -178,20 +178,6 @@ private struct SyncedLyricsView: View {
             }
         }
         .mask(edgeFade)
-    }
-
-    private func activeIndex(at time: TimeInterval) -> Int? {
-        var low = 0, high = lines.count - 1, found: Int?
-        while low <= high {
-            let mid = (low + high) / 2
-            if lines[mid].time <= time {
-                found = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return found
     }
 }
 

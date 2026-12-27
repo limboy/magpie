@@ -16,61 +16,12 @@ nonisolated enum TrackMatcher {
     ]
 
     /// Canonical dedupe key for radio history / seed exclusion.
-    static func dedupeKey(title: String, artist: String) -> String {
-        "\(normalizeArtist(artist))|\(normalizeTitle(title))"
-    }
-
     static func dedupeKey(_ track: Track) -> String {
-        dedupeKey(title: track.title, artist: track.artist)
+        SongMatcher.key(title: track.title, artist: track.artist)
     }
 
     static func dedupeKey(_ candidate: TrackCandidate) -> String {
-        dedupeKey(title: candidate.title, artist: candidate.artist)
-    }
-
-    static func normalizeTitle(_ raw: String) -> String {
-        var text = fold(raw)
-        // These regexes are slow and a whole library goes through here, so
-        // each runs only on titles with a character or word it needs.
-        if text.contains(where: { "([{".contains($0) }) {
-            text = text.replacing(
-                /\s*[\(\[\{][^\)\]\}]*(?:remaster(?:ed)?|deluxe|explicit|clean|mono|stereo|single version|album version|radio edit|bonus track|anniversary|edition|feat\.?|ft\.?|with\s)[^\)\]\}]*[\)\]\}]\s*/,
-                with: " "
-            )
-        }
-        if text.contains(where: { "-–—".contains($0) }) {
-            text = text.replacing(
-                /\s*[-–—]\s*(?:\d{4}\s+)?(?:remaster(?:ed)?(?:\s+\d{4})?|radio edit|single version|album version|explicit|clean|deluxe.*|mono|stereo)\s*$/,
-                with: ""
-            )
-        }
-        return cleanPunctuation(removingFeaturedArtists(text))
-    }
-
-    static func normalizeArtist(_ raw: String) -> String {
-        cleanPunctuation(removingFeaturedArtists(fold(raw)))
-    }
-
-    /// Cuts a trailing "feat. X" credit from folded text.
-    private static func removingFeaturedArtists(_ text: String) -> String {
-        guard text.contains("feat") || text.contains("ft") else { return text }
-        return text.replacing(/\s+(?:feat\.?|ft\.?|featuring)\s+.*$/, with: "")
-    }
-
-    /// Splits a multi-artist credit ("A & B", "A, B", "A / B") into normalized parts.
-    static func artistParts(_ raw: String) -> [String] {
-        let folded = fold(raw)
-        guard folded.contains(where: { ",&/x·、".contains($0) })
-                || folded.contains("feat") || folded.contains("ft") || folded.contains("and") else {
-            return [cleanPunctuation(folded)].filter { !$0.isEmpty }
-        }
-        let separators = /\s*(?:,|&|\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\band\b|\bx\b|·|、)\s*/
-        let parts = folded
-            .replacing(separators, with: "\n")
-            .split(separator: "\n")
-            .map { cleanPunctuation(String($0)) }
-            .filter { !$0.isEmpty }
-        return parts.isEmpty ? [cleanPunctuation(folded)].filter { !$0.isEmpty } : parts
+        SongMatcher.key(title: candidate.title, artist: candidate.artist)
     }
 
     /// Scores how well a candidate track matches a target recommendation (0...1).
@@ -82,15 +33,15 @@ nonisolated enum TrackMatcher {
         duration: TimeInterval = 0,
         isPreview: Bool = false
     ) -> Double {
-        let targetTitle = normalizeTitle(candidate.title)
-        let actualTitle = normalizeTitle(title)
+        let targetTitle = SongMatcher.title(candidate.title)
+        let actualTitle = SongMatcher.title(title)
         guard !targetTitle.isEmpty, !actualTitle.isEmpty else { return 0 }
 
         let titleSim = similarity(targetTitle, actualTitle)
         if titleSim < 0.35 { return 0 }
 
-        let targetArtist = normalizeArtist(candidate.artist)
-        let actualArtist = normalizeArtist(artist)
+        let targetArtist = SongMatcher.artist(candidate.artist)
+        let actualArtist = SongMatcher.artist(artist)
         let artistSim: Double
         if targetArtist.isEmpty {
             artistSim = 0.5
@@ -174,9 +125,9 @@ nonisolated enum TrackMatcher {
         candidateTitleRaw: String,
         candidateAlbumRaw: String
     ) -> Bool {
-        let targetFolded = fold(targetTitleRaw)
-        let candidateFolded = fold(candidateTitleRaw)
-        let albumFolded = fold(candidateAlbumRaw)
+        let targetFolded = SongMatcher.fold(targetTitleRaw)
+        let candidateFolded = SongMatcher.fold(candidateTitleRaw)
+        let albumFolded = SongMatcher.fold(candidateAlbumRaw)
         for term in penaltyTerms {
             if containsTerm(targetFolded, term: term) { continue }
             if containsTerm(candidateFolded, term: term) { return true }
@@ -203,11 +154,11 @@ nonisolated enum TrackMatcher {
     }
 
     private static func artistSimilarity(_ a: String, _ b: String) -> Double {
-        let normA = normalizeArtist(a)
-        let normB = normalizeArtist(b)
+        let normA = SongMatcher.artist(a)
+        let normB = SongMatcher.artist(b)
         if normA == normB { return 1.0 }
-        let partsA = artistParts(a)
-        let partsB = artistParts(b)
+        let partsA = SongMatcher.artistParts(a)
+        let partsB = SongMatcher.artistParts(b)
         var best = similarity(normA, normB)
         for pa in partsA {
             for pb in partsB {
@@ -259,25 +210,5 @@ nonisolated enum TrackMatcher {
         let aHasCJK = a.unicodeScalars.contains(where: isCJK)
         let bHasCJK = b.unicodeScalars.contains(where: isCJK)
         return aHasCJK != bHasCJK
-    }
-
-    private static func fold(_ raw: String) -> String {
-        let halfwidth = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
-        let simplified = halfwidth.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? halfwidth
-        return simplified
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
-    }
-
-    private static func cleanPunctuation(_ text: String) -> String {
-        let cleaned = text.unicodeScalars.map { scalar -> Character in
-            if CharacterSet.alphanumerics.contains(scalar) || isCJK(scalar) {
-                return Character(scalar)
-            }
-            return " "
-        }
-        return String(cleaned)
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
     }
 }

@@ -10,11 +10,11 @@ nonisolated struct LocalLibraryResolver: Sendable {
         var titleIndex: [String: [Track]] = [:]
         var artistIndex: [String: [Track]] = [:]
         for track in tracks where !track.isBook && !RemoteTrackID.isRemote(track.path) && ChapterID.parse(track.path) == nil {
-            let normTitle = TrackMatcher.normalizeTitle(track.title)
+            let normTitle = SongMatcher.title(track.title)
             if !normTitle.isEmpty {
                 titleIndex[normTitle, default: []].append(track)
             }
-            for part in TrackMatcher.artistParts(track.artist) {
+            for part in SongMatcher.artistParts(track.artist) {
                 artistIndex[part, default: []].append(track)
             }
         }
@@ -24,11 +24,11 @@ nonisolated struct LocalLibraryResolver: Sendable {
 
     func match(_ candidate: TrackCandidate, minimumScore: Double = TrackMatcher.defaultLocalThreshold) -> Track? {
         var pool: [String: Track] = [:]
-        let normTitle = TrackMatcher.normalizeTitle(candidate.title)
+        let normTitle = SongMatcher.title(candidate.title)
         if let hits = byTitle[normTitle] {
             for track in hits { pool[track.path] = track }
         }
-        for part in TrackMatcher.artistParts(candidate.artist) {
+        for part in SongMatcher.artistParts(candidate.artist) {
             if let hits = byArtist[part] {
                 for track in hits { pool[track.path] = track }
             }

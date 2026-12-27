@@ -3,10 +3,10 @@ import Foundation
 @main struct RadioChecks {
     static func main() async throws {
         // 1. TrackMatcher normalization & variant filtering
-        precondition(TrackMatcher.normalizeTitle("Yellow (Remastered 2011)") == "yellow")
-        precondition(TrackMatcher.normalizeTitle("Yellow - 2011 Remaster") == "yellow")
-        precondition(TrackMatcher.normalizeTitle("Fix You (feat. Someone)") == "fix you")
-        precondition(TrackMatcher.dedupeKey(title: "晴天 (Remastered)", artist: "周杰伦") == TrackMatcher.dedupeKey(title: "晴天", artist: "周杰伦"))
+        precondition(SongMatcher.title("Yellow (Remastered 2011)") == "yellow")
+        precondition(SongMatcher.title("Yellow - 2011 Remaster") == "yellow")
+        precondition(SongMatcher.title("Fix You (feat. Someone)") == "fix you")
+        precondition(SongMatcher.key(title: "晴天 (Remastered)", artist: "周杰伦") == SongMatcher.key(title: "晴天", artist: "周杰伦"))
 
         let yellow = TrackCandidate(title: "Yellow", artist: "Coldplay", duration: 266)
         let dirtyMatches = [
@@ -44,7 +44,7 @@ import Foundation
         precondition(TrackMatcher.bestMatch(for: qingtian, in: zhMatches)?.externalID == "ok")
 
         // Traditional <-> Simplified Chinese + cross-script artist alias ("Ara Kimbo" vs "胡德夫")
-        precondition(TrackMatcher.normalizeTitle("最最遙遠的路") == TrackMatcher.normalizeTitle("最最遥远的路"))
+        precondition(SongMatcher.title("最最遙遠的路") == SongMatcher.title("最最遥远的路"))
         let kimbo = TrackCandidate(title: "最最遥远的路", artist: "Ara Kimbo", duration: 251)
         let kimboMatch = ResolverMatch(externalID: "yt-kimbo", title: "最最遙遠的路", artist: "胡德夫", duration: 251)
         precondition(TrackMatcher.bestMatch(for: kimbo, in: [kimboMatch])?.externalID == "yt-kimbo")
@@ -79,7 +79,7 @@ import Foundation
             for c in batch1.candidates {
                 precondition(!seedKeys.contains(TrackMatcher.dedupeKey(c)), "Seed should be excluded: \(c.title)")
             }
-            let distinctArtists = Set(batch1.candidates.map { TrackMatcher.normalizeArtist($0.artist) })
+            let distinctArtists = Set(batch1.candidates.map { SongMatcher.artist($0.artist) })
             precondition(distinctArtists.count >= 3, "Expected artist diversity, got \(distinctArtists)")
 
             // Refill must exclude previous batch

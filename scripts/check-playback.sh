@@ -31,7 +31,7 @@ swiftc -swift-version 6 -default-isolation MainActor \
     -enable-upcoming-feature InferIsolatedConformances \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -module-cache-path "$CHECK_DIR/modules" -parse-as-library \
-    "$CHECK_DIR/Layout.swift" Magpie/Models/*.swift $SERVICES Tests/PlaybackChecks.swift \
+    "$CHECK_DIR/Layout.swift" Shared/*.swift Magpie/Models/*.swift $SERVICES Tests/PlaybackChecks.swift \
     -framework SwiftUI -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$CHECK_DIR/Info.plist" \
     -o "$CHECK_DIR/check"
 CFFIXED_USER_HOME="$CHECK_DIR/home" "$CHECK_DIR/check" "$CHECK_DIR/audio" "$@"

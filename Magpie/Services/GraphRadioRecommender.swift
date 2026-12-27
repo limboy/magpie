@@ -167,7 +167,7 @@ actor GraphRadioRecommender: RadioRecommender {
         var picked: [Track] = []
         var seenArtists = Set<String>()
         for song in songs {
-            let key = TrackMatcher.normalizeArtist(song.artist)
+            let key = SongMatcher.artist(song.artist)
             if !key.isEmpty, seenArtists.insert(key).inserted {
                 picked.append(song)
                 if picked.count >= Self.maxSeedsToAnalyze { return picked }
@@ -245,7 +245,7 @@ actor GraphRadioRecommender: RadioRecommender {
         // Try the full artist credit first so bands like "AC/DC" or "Earth, Wind & Fire"
         // aren't split before lookup; only split multi-artist strings if the full lookup misses.
         let fullArtist = seed.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let primaryPart = TrackMatcher.artistParts(seed.artist).first ?? ""
+        let primaryPart = SongMatcher.artistParts(seed.artist).first ?? ""
         var queries: [String] = []
         if !fullArtist.isEmpty { queries.append(fullArtist) }
         if !primaryPart.isEmpty, primaryPart.caseInsensitiveCompare(fullArtist) != .orderedSame {
@@ -253,7 +253,7 @@ actor GraphRadioRecommender: RadioRecommender {
         }
 
         for query in queries {
-            let cacheKey = TrackMatcher.normalizeArtist(query)
+            let cacheKey = SongMatcher.artist(query)
             if let cached = artistCache[cacheKey] { return cached }
             if let found = try? await searchArtist(query: query) {
                 artistCache[cacheKey] = found
@@ -268,7 +268,7 @@ actor GraphRadioRecommender: RadioRecommender {
               let artist = track.artist else {
             return nil
         }
-        artistCache[TrackMatcher.normalizeArtist(artist.name)] = artist
+        artistCache[SongMatcher.artist(artist.name)] = artist
         return artist
     }
 
@@ -293,7 +293,7 @@ actor GraphRadioRecommender: RadioRecommender {
         return ScoredCandidate(
             candidate: candidate,
             score: score + Double.random(in: 0...0.35),
-            artistKey: TrackMatcher.normalizeArtist(rawArtist)
+            artistKey: SongMatcher.artist(rawArtist)
         )
     }
 
