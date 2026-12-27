@@ -66,7 +66,7 @@ xcodebuild -project Magpie.xcodeproj -scheme Magpie -configuration Debug -derive
 open build/Build/Products/Debug/Magpie.app
 ```
 
-The checks in `Tests/` are standalone programs, each compiled and run by its own script. All but `check-radio.sh` and `check-shared.sh` need `ffmpeg`.
+The checks in `Tests/` are standalone programs, each compiled and run by its own script. All but `check-radio.sh`, `check-shared.sh` and `check-sort.sh` need `ffmpeg`.
 
 ```bash
 bash scripts/check-playback.sh       # player, queue and radio sessions
@@ -75,6 +75,7 @@ bash scripts/check-radio.sh          # recommendations and track matching
 bash scripts/check-plugins.sh        # radio sources
 bash scripts/check-remote-stream.sh  # streaming
 bash scripts/check-shared.sh         # code shared with the iPhone app
+bash scripts/check-sort.sh           # sorting in the iPhone app
 ```
 
 `check-plugins.sh --live` also tests against the real YouTube Music and NetEase.

@@ -39,6 +39,14 @@ final class Library {
     /// Everything, newest first.
     private(set) var tracks: [Track] = []
     private(set) var sections: [LibrarySection] = []
+    /// How the songs in each section are sorted.
+    var order = TrackOrder.saved {
+        didSet {
+            guard order != oldValue else { return }
+            order.save()
+            rebuild()
+        }
+    }
     private(set) var isRefreshing = false
     /// Files being read for their title, artist and cover.
     private(set) var reading: (done: Int, total: Int)?
@@ -156,7 +164,7 @@ final class Library {
             return Dictionary(grouping: inRoot) { $0.key.folders.first ?? "" }
                 .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
                 .map { name, content in
-                    let groups = content.map { folder, tracks in
+                    let groups = order.key != .standard ? [sorted(content.flatMap(\.value))] : content.map { folder, tracks in
                         // Something in a deeper folder is usually an album or a course, which has an order of its own.
                         let deeper = folder.folders.dropFirst()
                         return LibrarySection.Group(heading: deeper.joined(separator: " / "), tracks: deeper.isEmpty ? tracks : tracks.sorted {
@@ -173,6 +181,11 @@ final class Library {
             guard counts[section.title] ?? 0 > 1, section.title != root else { return section }
             return LibrarySection(id: section.id, title: "\(section.title) · \(root)", groups: section.groups)
         }
+    }
+
+    /// One list across all folders of a section: an order chosen for the songs wouldn't show if each folder had its own.
+    private func sorted(_ tracks: [Track]) -> LibrarySection.Group {
+        LibrarySection.Group(heading: "", tracks: order.sorted(tracks) { entries[$0.id]?.added ?? .distantPast })
     }
 
     // MARK: Chosen folders

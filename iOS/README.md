@@ -13,6 +13,8 @@ accounts, no third-party dependencies.
 
 - **Folders as the library** — each folder inside the ones you choose
   gets its own tab. Changes made on your Mac show up on the phone.
+- **Sorting** — by title, artist, album, length or date added, in either
+  direction. The default keeps albums in deeper folders together.
 - **iCloud** — files download when played, or ahead of time for offline
   listening. Free the space again whenever you like.
 - **Tags** — title, artist, album and cover come from the files, or from

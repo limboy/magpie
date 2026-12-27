@@ -294,6 +294,7 @@ private struct SectionPage: View {
                         .disabled(tracks.isEmpty)
                     actionButton("Shuffle", icon: "shuffle") { player.playAll(tracks, shuffled: true) }
                         .disabled(tracks.isEmpty)
+                    sortMenu
                     layoutSwitch
                 }
 
@@ -339,6 +340,8 @@ private struct SectionPage: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.system(size: 16, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundStyle(Color.highlight)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(buttonShape.fill(.fill.tertiary))
@@ -347,21 +350,56 @@ private struct SectionPage: View {
         .buttonStyle(.plain)
     }
 
+    private var sortMenu: some View {
+        let order = library.order
+        return Menu {
+            Picker("Sort By", selection: Binding {
+                order.key
+            } set: { key in
+                guard key != order.key else { return }
+                library.order = TrackOrder(key: key, ascending: key.startsAscending)
+            }) {
+                ForEach(TrackOrder.Key.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.inline)
+            if order.key != .standard {
+                Picker("Direction", selection: Binding { order.ascending } set: { library.order.ascending = $0 }) {
+                    // What each key starts with comes first.
+                    ForEach([order.key.startsAscending, !order.key.startsAscending], id: \.self) {
+                        Text(order.key.directionTitle(ascending: $0)).tag($0)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+        } label: {
+            squareIcon("arrow.up.arrow.down")
+        }
+        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Sort")
+        .accessibilityValue(order.key.title)
+    }
+
     private var layoutSwitch: some View {
         Button {
             withAnimation(.smooth(duration: 0.3)) { layout = layout.other }
         } label: {
             // Shows what it switches to.
-            Image(systemName: layout == .list ? "square.grid.2x2" : "list.bullet")
-                .font(.system(size: 17, weight: .semibold))
-                .contentTransition(.symbolEffect(.replace))
-                .foregroundStyle(Color.subdued)
-                .frame(width: 48, height: 48)
-                .background(buttonShape.fill(.fill.tertiary))
-                .contentShape(buttonShape)
+            squareIcon(layout == .list ? "square.grid.2x2" : "list.bullet")
         }
         .buttonStyle(.plain)
         .accessibilityLabel(layout == .list ? "Show as grid" : "Show as list")
+    }
+
+    private func squareIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 17, weight: .semibold))
+            .contentTransition(.symbolEffect(.replace))
+            .foregroundStyle(Color.subdued)
+            .frame(width: 48, height: 48)
+            .background(buttonShape.fill(.fill.tertiary))
+            .contentShape(buttonShape)
     }
 
     private var buttonShape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
