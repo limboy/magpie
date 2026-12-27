@@ -18,13 +18,17 @@ targets:
     sources:
       - path: Music
       - path: ../Shared
+      # The Mac app's icon, made in Icon Composer.
+      - path: ../assets/app.icon
+        type: file
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: me.limboy.music
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_FILE: Music/Info.plist
         GENERATE_INFOPLIST_FILE: YES
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_APPICON_NAME: app
         INFOPLIST_KEY_CFBundleDisplayName: Music
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
