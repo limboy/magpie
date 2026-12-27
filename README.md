@@ -1,16 +1,23 @@
 # Magpie
 
-A native macOS 26+ audio player for your local library, with a radio that finds similar songs. Written in SwiftUI + AVFoundation.
+A native macOS 26+ audio player for your local library, with a radio that finds similar songs. Written in SwiftUI + AVFoundation. There's an [iPhone app](#iphone-app) too.
 
-![](assets/s1.jpg)
-![](assets/s2.jpg)
+![The song list, with collections and folders in the sidebar and the player bar at the bottom](assets/screenshots/library.png)
+
+[Download](#download) · [Features](#features) · [Radio](#radio) · [iPhone app](#iphone-app) · [Build](#build)
 
 ## Two modes
 
 - **List mode**: collections and their folders in the sidebar, a song table, and a floating player bar with transport controls, artwork, progress, Radio, Up Next and lyrics. The toolbar has a filter/sort menu (All Songs / Only Favorites, sort order) and search, which can look in everything or just titles, artists or albums.
 - **Player mode**: a full-window player with large artwork, synced lyrics (click a line to seek), and a backdrop tinted by the artwork.
 
-Switch modes with ⇧⌘F, or click the artwork in the player bar to open the player and its close button to go back. Each mode keeps its own window size.
+Switch modes with ⇧⌘F, or click the artwork in the player bar to open the player and its close button to go back. Each mode keeps its own window size, so the player can stay small.
+
+![The player, with large artwork and synced lyrics](assets/screenshots/player.png)
+
+<p align="center">
+  <img src="assets/screenshots/mini-player.png" width="350" alt="The player in a small window, without lyrics">
+</p>
 
 ## Features
 
@@ -28,6 +35,8 @@ Switch modes with ⇧⌘F, or click the artwork in the player bar to open the pl
 - Shortcuts: Space play/pause · ⌘←/→ previous/next · ⇧⌘←/→ ±15s · ⌘↑/↓ volume · ⌘L favorite · ⌘U lyrics · ⌘F search · ⌘, settings.
 - Formats: MP3, AAC/M4A/M4B, ALAC, FLAC, WAV, AIFF, CAF. OGG isn't supported by AVFoundation.
 
+![An audiobook opened in the song list, showing its chapters](assets/screenshots/audiobook.png)
+
 ## Radio
 
 Right-click one or more songs and choose **Start Radio**, or click the Radio button in the player bar. Magpie queues similar songs and keeps adding more as you listen. Stopping Radio brings back the queue you had before.
@@ -39,6 +48,10 @@ Songs already in your library play from your own files (you can turn this off). 
 | Apple Music Preview (default) | 30-second previews | Nothing |
 | YouTube Music | Full tracks | Nothing; [yt-dlp](https://github.com/yt-dlp/yt-dlp) as an optional fallback |
 | NetEase Cloud Music (网易云音乐) | Full tracks | Nothing; a `MUSIC_U` cookie for VIP songs and lossless |
+
+<p align="center">
+  <img src="assets/screenshots/radio-settings.png" width="560" alt="Settings, with the music sources Radio can use">
+</p>
 
 **Check Connection** in Settings tests the selected source. Full tracks can be downloaded into the current folder. M4A files are saved with tags and artwork; MP3 and FLAC need `ffmpeg` for that. Previews can't be downloaded.
 
@@ -82,7 +95,24 @@ bash scripts/check-sort.sh           # sorting in the iPhone app
 
 ## iPhone app
 
-[`iOS/`](iOS) is a separate iPhone player with its own Xcode project. `Shared/` holds the code both apps use: song matching, `.lrc` parsing, and the LRCLIB and YouTube Music clients. After adding or removing files there, run `xcodegen generate` in the root and in `iOS/`.
+[`iOS/`](iOS) is a separate iPhone player (iOS 26+) for the audio files in folders you choose, usually in iCloud Drive.
+
+<p align="center">
+  <img src="assets/screenshots/iphone-library.png" width="24%" alt="iPhone library in light mode">
+  <img src="assets/screenshots/iphone-library-dark.png" width="24%" alt="iPhone library in dark mode">
+  <img src="assets/screenshots/iphone-player.png" width="24%" alt="iPhone player">
+  <img src="assets/screenshots/iphone-lyrics.png" width="24%" alt="iPhone player with synced lyrics">
+</p>
+
+- Each folder gets its own tab, sorted by title, artist, album, length or date added.
+- iCloud files download when played, or ahead of time for offline listening.
+- Synced lyrics, a queue, AirPlay, background audio and Lock Screen controls.
+- Radio, with recommendations and full tracks from YouTube Music.
+- Light and dark mode.
+
+Build it from its own Xcode project, as described in [`iOS/README.md`](iOS/README.md).
+
+`Shared/` holds the code both apps use: song matching, `.lrc` parsing, and the LRCLIB and YouTube Music clients. After adding or removing files there, run `xcodegen generate` in the root and in `iOS/`.
 
 ## Releasing
 
