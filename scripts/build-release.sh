@@ -22,7 +22,8 @@
 # For testing: BUNDLE_ID, FEED_URL and DOWNLOAD_BASE.
 #
 # Release notes come from the given Markdown file (one "- item" per line),
-# or else from the commit subjects since the previous tag.
+# or else from the commit subjects since the previous tag, leaving out the
+# iPhone app in iOS/.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -42,7 +43,7 @@ if [[ -n $notes_file ]]; then
 else
   previous=$(git describe --tags --abbrev=0 "v$version^" 2>/dev/null \
     || git describe --tags --abbrev=0 2>/dev/null || true)
-  git log --no-merges --format='- %s' ${previous:+$previous..}HEAD | grep -v '^- Release v' > $dist/notes.md || true
+  git log --no-merges --format='- %s' ${previous:+$previous..}HEAD -- . ':(exclude)iOS' | grep -v '^- Release v' > $dist/notes.md || true
 fi
 
 extra=()

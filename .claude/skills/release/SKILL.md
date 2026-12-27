@@ -29,13 +29,13 @@ The last tag is the last release (with no tags, this is the first release; sugge
 ## 3. Draft the notes
 
 ```bash
-last=$(git describe --tags --abbrev=0 2>/dev/null); git log --no-merges --format='%h %s' ${last:+$last..}HEAD
+last=$(git describe --tags --abbrev=0 2>/dev/null); git log --no-merges --format='%h %s' ${last:+$last..}HEAD -- . ':(exclude)iOS'
 ```
 
 Turn the commits into a short list for listeners, not developers. Each line becomes a bullet in Sparkle's "new version available" window and on the GitHub release:
 
 - One `- ` line per user-visible change, in plain words ("Lyrics show only in the full player", not "Remove inspector").
-- Leave out refactors, build and CI changes, and `Release v…` commits.
+- Leave out the iPhone app in `iOS/` (the command above does), refactors, build and CI changes, and `Release v…` commits.
 
 Write the notes to a file in your scratchpad. Then confirm the version and the notes together with an AskUserQuestion popup, not a question in text: the recommended version first, with the notes as its preview, an alternative version if one is plausible, and "Don't release yet".
 
