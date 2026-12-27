@@ -2,17 +2,32 @@ import SwiftUI
 
 struct LibraryView: View {
     @Environment(Library.self) private var library
+    @Environment(Connectivity.self) private var connectivity
     @AppStorage("selectedSection") private var selection = ""
     @State private var page: String?
     @State private var query = ""
     @State private var searching = false
     @State private var showDownloads = false
     @State private var showFolders = false
+    @State private var onlineSearch = OnlineSearch()
+    @State private var saveTargetID = ""
     @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var activeSaveTarget: Library.SaveTarget? {
+        library.saveTarget(preferredSectionID: saveTargetID.isEmpty ? selection : saveTargetID)
+    }
+
+    private var showingOnlineSearch: Bool {
+        !trimmedQuery.isEmpty && onlineSearch.phase != .idle && onlineSearch.query == trimmedQuery
+    }
 
     /// What matches the search in any folder, or nil when not searching.
     private var results: LibrarySection? {
-        let q = query.trimmingCharacters(in: .whitespaces)
+        let q = trimmedQuery
         guard !q.isEmpty else { return nil }
         let groups = library.sections.compactMap { section -> LibrarySection.Group? in
             let found = section.tracks.filter {
@@ -25,6 +40,12 @@ struct LibraryView: View {
         return LibrarySection(id: "search", title: "", groups: groups)
     }
 
+    private func startOnlineSearch() {
+        guard connectivity.isOnline, !trimmedQuery.isEmpty else { return }
+        searchFocused = false
+        onlineSearch.search(trimmedQuery, folder: activeSaveTarget?.folder)
+    }
+
     var body: some View {
         let sections = library.sections
         VStack(spacing: 0) {
@@ -34,9 +55,28 @@ struct LibraryView: View {
                 let results = self.results
                 header(showsPicker: results == nil && sections.count > 1)
                     .padding(.bottom, 14)
-                if let results {
-                    SectionPage(section: results, query: query)
-                        .ignoresSafeArea(edges: .bottom)
+                if showingOnlineSearch {
+                    OnlineSearchPage(
+                        search: onlineSearch,
+                        query: trimmedQuery,
+                        localMatchCount: results?.tracks.count ?? 0,
+                        target: activeSaveTarget,
+                        targets: library.saveTargets,
+                        onSelectTarget: { target in
+                            saveTargetID = target.id
+                            onlineSearch.updateFolder(target.folder)
+                        },
+                        onRetry: { startOnlineSearch() },
+                        onShowLibrary: { onlineSearch.reset() }
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                } else if let results {
+                    SectionPage(
+                        section: results,
+                        query: trimmedQuery,
+                        onSearchOnline: connectivity.isOnline ? { startOnlineSearch() } : nil
+                    )
+                    .ignoresSafeArea(edges: .bottom)
                 } else if sections.isEmpty {
                     SectionPage(section: LibrarySection(id: "", title: "", groups: []))
                 } else {
@@ -44,11 +84,17 @@ struct LibraryView: View {
                 }
             }
         }
+        .onChange(of: query) {
+            if onlineSearch.phase != .idle, trimmedQuery != onlineSearch.query {
+                onlineSearch.reset()
+            }
+        }
         .onChange(of: page) { _, new in
             guard let new, new != selection else { return }
             withAnimation(.spring(duration: 0.45, bounce: 0.18)) { selection = new }
         }
         .onChange(of: selection) { _, new in
+            if saveTargetID.isEmpty { onlineSearch.updateFolder(activeSaveTarget?.folder) }
             guard page != new else { return }
             withAnimation(.smooth(duration: 0.35)) { page = new }
         }
@@ -104,7 +150,10 @@ struct LibraryView: View {
                                             label: searching ? "Close search" : "Search library") {
                                 withAnimation(.spring(duration: 0.4, bounce: 0.15)) {
                                     searching.toggle()
-                                    if !searching { query = "" }
+                                    if !searching {
+                                        query = ""
+                                        onlineSearch.reset()
+                                    }
                                 }
                                 searchFocused = searching
                             }
@@ -129,6 +178,22 @@ struct LibraryView: View {
                             .focused($searchFocused)
                             .submitLabel(.search)
                             .autocorrectionDisabled()
+                            .onSubmit {
+                                if results?.tracks.isEmpty == true || showingOnlineSearch {
+                                    startOnlineSearch()
+                                }
+                            }
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                onlineSearch.reset()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 44)
@@ -281,6 +346,7 @@ private enum LibraryLayout: String {
 private struct SectionPage: View {
     let section: LibrarySection
     var query = ""
+    var onSearchOnline: (() -> Void)? = nil
     @AppStorage("libraryLayout") private var layout = LibraryLayout.list
     @Environment(Library.self) private var library
     @Environment(Player.self) private var player
@@ -412,6 +478,23 @@ private struct SectionPage: View {
             } else if !query.isEmpty {
                 Image(systemName: "magnifyingglass").font(.title2)
                 Text("No matches for “\(query)”")
+                if let onSearchOnline {
+                    Button(action: onSearchOnline) {
+                        Label("Search YouTube Music", systemImage: "globe")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.highlight)
+                            .padding(.horizontal, 18)
+                            .frame(height: 44)
+                            .background(Capsule().fill(.fill.tertiary))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                } else {
+                    Text("Connect to the internet to search YouTube Music.")
+                        .font(.footnote)
+                        .foregroundStyle(Color.subdued)
+                        .padding(.top, 2)
+                }
             } else {
                 Image(systemName: "music.note.list").font(.title2)
                 Text("No music in your folders yet.")
@@ -543,5 +626,259 @@ private struct TrackCell: View {
             DownloadMenuItems(track: track)
         }
         .animation(.spring(duration: 0.35), value: isCurrent)
+    }
+}
+
+
+// MARK: - Online Search
+
+private struct OnlineSearchPage: View {
+    let search: OnlineSearch
+    let query: String
+    let localMatchCount: Int
+    let target: Library.SaveTarget?
+    let targets: [Library.SaveTarget]
+    let onSelectTarget: (Library.SaveTarget) -> Void
+    let onRetry: () -> Void
+    let onShowLibrary: () -> Void
+    @Environment(Player.self) private var player
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                header
+
+                switch search.phase {
+                case .idle:
+                    EmptyView()
+
+                case .searching:
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("Searching YouTube Music…")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+
+                case .empty:
+                    VStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.title2)
+                        Text("No results on YouTube Music for “\(query)”")
+                            .multilineTextAlignment(.center)
+                        Button("Try Again", action: onRetry)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.highlight)
+                            .padding(.top, 6)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+
+                case .failed(let message):
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle").font(.title2)
+                        Text(message)
+                            .multilineTextAlignment(.center)
+                        Button("Try Again", action: onRetry)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.highlight)
+                            .padding(.top, 6)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+
+                case .results(let tracks):
+                    LazyVStack(spacing: 0) {
+                        ForEach(tracks) { track in
+                            OnlineTrackRow(track: track, canSave: target != nil)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 4)
+            .padding(.bottom, 24)
+        }
+        .scrollIndicators(.hidden)
+        .contentMargins(.bottom, player.current == nil ? 40 : 120, for: .scrollContent)
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            if let target {
+                if targets.count > 1 {
+                    Menu {
+                        ForEach(targets) { item in
+                            Button {
+                                onSelectTarget(item)
+                            } label: {
+                                if item.id == target.id {
+                                    Label(item.title, systemImage: "checkmark")
+                                } else {
+                                    Text(item.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill").font(.system(size: 11))
+                            Text("Save to \(target.title)")
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 9))
+                        }
+                        .foregroundStyle(Color.subdued)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(.fill.tertiary))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.fill").font(.system(size: 11))
+                        Text("Save to \(target.title)")
+                            .font(.footnote.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.subdued)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if localMatchCount > 0 {
+                Button(action: onShowLibrary) {
+                    Text("In Library (\(localMatchCount))")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color.highlight)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(.fill.tertiary))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+private struct OnlineTrackRow: View {
+    let track: Track
+    let canSave: Bool
+    @Environment(Player.self) private var player
+    @Environment(Downloads.self) private var downloads
+
+    var body: some View {
+        let isCurrent = player.current?.id == track.id
+            || (track.videoID != nil && player.current?.videoID == track.videoID)
+        let state = downloads.state(for: track)
+
+        HStack(spacing: 12) {
+            Button {
+                if isCurrent {
+                    player.togglePlay()
+                } else {
+                    player.play(track, in: [track])
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Artwork(track.cover(150), cornerRadius: 8)
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(isCurrent ? Color.highlight : .primary)
+                        if !track.subtitle.isEmpty {
+                            Text(track.subtitle)
+                                .font(.system(size: 13))
+                                .foregroundStyle(Color.subdued)
+                        }
+                    }
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if isCurrent {
+                        LevelBars(isPlaying: player.isPlaying, color: .highlight)
+                    } else if track.seconds > 0 {
+                        Text(track.seconds.clock)
+                            .font(.system(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.subdued)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!player.isPlayable(track))
+
+            downloadButton(state: state)
+        }
+        .frame(height: 64)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5)
+                .padding(.leading, 60)
+        }
+        .opacity(player.isPlayable(track) ? 1 : 0.35)
+        .contextMenu {
+            StartRadioButton(track: track)
+            DownloadMenuItems(track: track)
+        }
+        .animation(.easeInOut(duration: 0.25), value: isCurrent)
+    }
+
+    @ViewBuilder
+    private func downloadButton(state: Downloads.State) -> some View {
+        switch state {
+        case .queued, .downloading:
+            Menu {
+                DownloadMenuItems(track: track)
+            } label: {
+                DownloadBadge(track: track, size: 18)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Downloading")
+
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(Color.highlight)
+                .frame(width: 36, height: 36)
+                .accessibilityLabel("In your library")
+
+        case .failed:
+            Button {
+                downloads.download([track])
+            } label: {
+                Image(systemName: "exclamationmark.arrow.circlepath")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.orange)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSave)
+            .accessibilityLabel("Retry download")
+
+        case .none:
+            Button {
+                downloads.download([track])
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(Color.subdued)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSave)
+            .accessibilityLabel("Save to library")
+        }
     }
 }

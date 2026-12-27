@@ -124,6 +124,34 @@ final class Library {
         track.folder.flatMap { folder in sections.first { $0.id == Self.sectionID(folder) } }
     }
 
+    /// A reachable folder where newly downloaded songs can be saved.
+    struct SaveTarget: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let folder: Location
+    }
+
+    var saveTargets: [SaveTarget] {
+        let sectionTargets = sections.compactMap { section -> SaveTarget? in
+            guard let loc = section.tracks.first?.folder, !unavailable.contains(loc.root) else { return nil }
+            return SaveTarget(
+                id: section.id,
+                title: section.title,
+                folder: Location(root: loc.root, folders: Array(loc.folders.prefix(1)))
+            )
+        }
+        if !sectionTargets.isEmpty { return sectionTargets }
+        return roots.compactMap { root in
+            guard !unavailable.contains(root.id) else { return nil }
+            return SaveTarget(id: root.id.uuidString, title: root.name, folder: Location(root: root.id, folders: []))
+        }
+    }
+
+    func saveTarget(preferredSectionID: String) -> SaveTarget? {
+        let targets = saveTargets
+        return targets.first { $0.id == preferredSectionID } ?? targets.first
+    }
+
     private static func sectionID(_ folder: Location) -> String {
         ([folder.root.uuidString] + folder.folders.prefix(1)).joined(separator: "/")
     }

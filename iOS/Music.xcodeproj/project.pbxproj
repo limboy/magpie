@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		128EDAA16C0B1B5D12202681 /* FileNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ACECFF7D2EDD71BAFBFFE34 /* FileNames.swift */; };
 		1BBC3C29841CA1B02084C5FC /* LRC.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75E3D12851A6E476AA22B0B6 /* LRC.swift */; };
+		20DFC1270694EC20D38C5501 /* OnlineSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE26A68D248C17C502E38694 /* OnlineSearch.swift */; };
 		2C118F00AC18149D4A291A65 /* CloudFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A06E828CF11399711A987EBB /* CloudFile.swift */; };
 		334202F8C12327C71ABEEA36 /* SongMatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00CC323077001F53465FBDE3 /* SongMatcher.swift */; };
 		352281BE2A2488F1C7639AF2 /* Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1497BBF387F924DD0D59F573 /* Library.swift */; };
@@ -62,6 +63,7 @@
 		B94A88EFA3FBD0651A55756C /* Music.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Music.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1015C5FFE956C3BAD365B4F /* app.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = app.icon; sourceTree = "<group>"; };
 		C95C7DD5E4827D8984F1BF96 /* YouTubeMusic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeMusic.swift; sourceTree = "<group>"; };
+		CE26A68D248C17C502E38694 /* OnlineSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnlineSearch.swift; sourceTree = "<group>"; };
 		D0A0BC745C3A295CBBDEF9EE /* Radio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Radio.swift; sourceTree = "<group>"; };
 		D4813E94F9ED74DB6779E5FB /* LRCLIB.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRCLIB.swift; sourceTree = "<group>"; };
 		E7F62E50233EE4D0249702B8 /* Lyrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Lyrics.swift; sourceTree = "<group>"; };
@@ -115,6 +117,7 @@
 				925E5CBC004061BFAD440411 /* ImageCache.swift */,
 				1497BBF387F924DD0D59F573 /* Library.swift */,
 				E7F62E50233EE4D0249702B8 /* Lyrics.swift */,
+				CE26A68D248C17C502E38694 /* OnlineSearch.swift */,
 				0C77D1129A0AD84C68915677 /* Player.swift */,
 				D0A0BC745C3A295CBBDEF9EE /* Radio.swift */,
 				232BE0484EF352FBC0CC547B /* RadioFile.swift */,
@@ -258,6 +261,7 @@
 				398539B7BD00F35C0567DDBB /* MiniPlayer.swift in Sources */,
 				E0B6CC5FA4BB1C2A1629233C /* MusicApp.swift in Sources */,
 				4E16CEF1392933E88BE303BB /* NowPlayingView.swift in Sources */,
+				20DFC1270694EC20D38C5501 /* OnlineSearch.swift in Sources */,
 				A6746249794FF7E14799313A /* Player.swift in Sources */,
 				FB127D4DBC92E9AD12C04E8B /* Radio.swift in Sources */,
 				D20DD10FD1BB94C890919555 /* RadioFile.swift in Sources */,

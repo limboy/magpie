@@ -126,7 +126,7 @@ struct DownloadsSheet: View {
                 }
 
                 if !downloads.saves.isEmpty {
-                    Section("Saving from Radio") {
+                    Section("Saving to Library") {
                         ForEach(downloads.saves) { SaveRow(track: $0.track) }
                     }
                 }
