@@ -13,10 +13,9 @@ A native macOS 26+ audio player for your local library, with a radio that finds 
 
 Switch modes with ⇧⌘F, or click the artwork in the player bar to open the player and its close button to go back. Each mode keeps its own window size, so the player can stay small.
 
-![The player, with large artwork and synced lyrics](assets/screenshots/player.png)
-
 <p align="center">
-  <img src="assets/screenshots/mini-player.png" width="350" alt="The player in a small window, without lyrics">
+  <img src="assets/screenshots/player.png" width="67%" alt="The player, with large artwork and synced lyrics">
+  <img src="assets/screenshots/mini-player.png" width="31.5%" alt="The player in a small window, without lyrics">
 </p>
 
 ## Features
