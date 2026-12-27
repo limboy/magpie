@@ -75,6 +75,8 @@ final class AppState {
     }
     /// Bumped to ask the library view to focus its search field.
     var searchFocusRequest = 0
+    /// Bumped when Return is pressed in the search field.
+    var searchSubmitRequest = 0
     /// The book opened in the song list, showing its chapters.
     var openBook: String?
     /// The song shown in the Get Info sheet, if open.

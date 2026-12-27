@@ -176,6 +176,49 @@ final class ResolverPluginManager {
         await registrySyncTask?.value
     }
 
+    /// Sources capable of full-track downloads (everything except preview-only sources).
+    var downloadableSources: [MusicSource] {
+        availableSources.filter { !$0.isPreviewOnly }
+    }
+
+    /// Activates `sourceID` in memory and queues its registration in `ResolverRegistry`
+    /// without changing `selectedSourceID` or deactivating other active sources.
+    @discardableResult
+    func activateSourceIfNeeded(_ sourceID: String) -> (any TrackResolver)? {
+        if sourceID == ITunesPreviewResolver.resolverID {
+            return registry.previewResolver
+        }
+        if let active = activeResolvers[sourceID] {
+            return active
+        }
+        if sourceID == YouTubeMusicResolver.resolverID, usesBuiltInYouTube {
+            activateYouTube()
+            return activeResolvers[sourceID]
+        }
+        guard let index = plugins.firstIndex(where: { $0.id == sourceID }) else {
+            return nil
+        }
+        activate(&plugins[index])
+        rebuildSources()
+        return activeResolvers[sourceID]
+    }
+
+    /// Ensures `sourceID` is activated and registered in `ResolverRegistry`, returning its resolver.
+    func resolver(for sourceID: String) async throws -> any TrackResolver {
+        if let source = availableSources.first(where: { $0.id == sourceID }),
+           let missing = source.missingDependency {
+            throw ResolverError.streamUnavailable(missing)
+        }
+        guard let resolver = activateSourceIfNeeded(sourceID) else {
+            if let error = availableSources.first(where: { $0.id == sourceID })?.loadError {
+                throw ResolverError.streamUnavailable(error)
+            }
+            throw ResolverError.unknownResolver(sourceID)
+        }
+        await waitForActiveSourceReady()
+        return resolver
+    }
+
     /// Verifies that the currently selected music source can search and resolve a stream.
     func verifySelectedSource() async -> (ok: Bool, message: String) {
         await waitForActiveSourceReady()

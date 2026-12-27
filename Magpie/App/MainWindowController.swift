@@ -5,7 +5,7 @@ import SwiftUI
 /// The main window, in AppKit so its toolbar follows the split view's
 /// dividers: the song list's items stay over the song list, whichever
 /// sidebars are open. SwiftUI draws everything inside, and the title item.
-final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate, NSSearchFieldDelegate {
     private let library: LibraryStore
     private let player: PlayerEngine
     private let sources: ResolverPluginManager
@@ -196,6 +196,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             search.searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
             search.resignsFirstResponderWithCancel = true
             search.searchField.sendsSearchStringImmediately = true
+            search.searchField.delegate = self
             search.searchField.target = self
             search.searchField.action = #selector(searchChanged)
             item = search
@@ -241,6 +242,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc private func searchChanged(_ field: NSSearchField) {
         ui.searchText = field.stringValue
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() {
+            ui.searchText = control.stringValue
+            ui.searchSubmitRequest &+= 1
+            return true
+        }
+        return false
     }
 
     /// The search field's magnifying-glass menu: which fields to look in.

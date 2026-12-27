@@ -186,12 +186,22 @@ final class ArtworkCache {
 
     func image(_ path: String, maxPixel: Int) async -> NSImage? {
         let path = RemoteTrackID.isRemote(path) ? path : ChapterID.file(path)
+        let remote = RemoteTrackID.isRemote(path) ? remoteMetadata?(path) : nil
+        return await loadImage(path: path, remote: remote, maxPixel: maxPixel)
+    }
+
+    /// Loads and caches artwork for a `RemoteTrackMeta` directly, without requiring
+    /// it to remain registered in `EphemeralTrackStore`.
+    func image(for meta: RemoteTrackMeta, maxPixel: Int) async -> NSImage? {
+        await loadImage(path: meta.id, remote: meta, maxPixel: maxPixel)
+    }
+
+    private func loadImage(path: String, remote: RemoteTrackMeta?, maxPixel: Int) async -> NSImage? {
         let key = key(path, maxPixel)
         if let image = images.object(forKey: key as NSString) { return image }
         if isMissing(path) { return nil }
         if let task = inflight[key] { return await task.value }
 
-        let remote = RemoteTrackID.isRemote(path) ? remoteMetadata?(path) : nil
         let task = Task<NSImage?, Never> {
             let art: SendableImage?
             if RemoteTrackID.isRemote(path) {
@@ -208,7 +218,7 @@ final class ArtworkCache {
         if let image {
             let cost = image.representations.first.map { $0.pixelsWide * $0.pixelsHigh * 4 } ?? 0
             images.setObject(image, forKey: key as NSString, cost: cost)
-        } else {
+        } else if !RemoteTrackID.isRemote(path) || remote != nil {
             missing[path] = Date()
         }
         return image

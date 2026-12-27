@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ArtworkView: View {
     let path: String?
+    var remoteMeta: RemoteTrackMeta? = nil
     var maxPixel = 128
     var cornerRadius: CGFloat = 6
     /// `.fill` crops to a square; `.fit` shows the whole image at its own
@@ -47,17 +48,23 @@ struct ArtworkView: View {
                     .clipShape(.rect(cornerRadius: cornerRadius))
                 }
             }
-        .task(id: path.map { "\($0)#\(ArtworkCache.shared.generation($0))" }) {
-            guard let path else {
+        .task(id: (remoteMeta?.id ?? path).map { "\($0)#\(ArtworkCache.shared.generation($0))" }) {
+            let effectivePath = remoteMeta?.id ?? path
+            guard let effectivePath else {
                 image = nil
                 return
             }
-            if let cached = ArtworkCache.shared.cached(path, maxPixel: maxPixel) {
+            if let cached = ArtworkCache.shared.cached(effectivePath, maxPixel: maxPixel) {
                 image = cached
                 return
             }
             image = nil
-            let loaded = await ArtworkCache.shared.image(path, maxPixel: maxPixel)
+            let loaded: NSImage?
+            if let remoteMeta {
+                loaded = await ArtworkCache.shared.image(for: remoteMeta, maxPixel: maxPixel)
+            } else {
+                loaded = await ArtworkCache.shared.image(effectivePath, maxPixel: maxPixel)
+            }
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) { image = loaded }
         }

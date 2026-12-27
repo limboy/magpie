@@ -474,6 +474,79 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         precondition(activeAfterYTM.map(\.id) == ["youtube-music", ITunesPreviewResolver.resolverID])
         print("Bundled music sources discovery & selection checks passed: \(sourceIDs)")
 
+        // 5. Verify OnlineSearchStore & on-demand resolver activation without changing Radio source
+        let savedOnlineSourcePref = UserDefaults.standard.object(forKey: "onlineSearchSource")
+        UserDefaults.standard.removeObject(forKey: "onlineSearchSource")
+        defer {
+            if let savedOnlineSourcePref {
+                UserDefaults.standard.set(savedOnlineSourcePref, forKey: "onlineSearchSource")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "onlineSearchSource")
+            }
+        }
+        // Copy Subsonic example into isolated user resolvers dir so OnlineSearchStore can search & download against MockPluginHTTPServer
+        let userSubsonicDir = isolatedUserDir.appendingPathComponent("subsonic", isDirectory: true)
+        try FileManager.default.copyItem(at: subsonicDir, to: userSubsonicDir)
+        defer { try? FileManager.default.removeItem(at: userSubsonicDir) }
+
+        let onlineRegistry = ResolverRegistry()
+        let onlineManager = ResolverPluginManager(
+            registry: onlineRegistry,
+            directory: isolatedUserDir,
+            bundledDirectory: sourcesDir
+        )
+        onlineManager.selectSource(ITunesPreviewResolver.resolverID)
+        await onlineManager.waitForActiveSourceReady()
+        onlineManager.setSetting("server", value: "http://127.0.0.1:\(port)", for: "subsonic")
+        onlineManager.setSetting("username", value: "alice", for: "subsonic")
+        onlineManager.setSetting("password", value: "secret-pass", for: "subsonic")
+        onlineManager.setSetting("format", value: "raw", for: "subsonic")
+
+        let onlineSearch = OnlineSearchStore()
+        // When Radio source is preview-only, online search defaults to a downloadable source (YouTube Music)
+        precondition(onlineSearch.resolvedSourceID(from: onlineManager) == YouTubeMusicResolver.resolverID)
+        precondition(onlineSearch.availableSources(from: onlineManager).allSatisfy { !$0.isPreviewOnly })
+
+        // Searching with Subsonic activates it on demand without changing Radio's selectedSourceID
+        onlineSearch.search(query: "Yellow", sourceID: "subsonic", sources: onlineManager)
+        for _ in 0..<60 {
+            if onlineSearch.phase != .searching { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .results(let onlineResults) = onlineSearch.phase, onlineResults.count == 1 else {
+            preconditionFailure("Expected 1 online search result, got \(onlineSearch.phase)")
+        }
+        precondition(onlineResults[0].track.title == "Yellow" && onlineResults[0].track.artist == "Coldplay")
+        precondition(onlineManager.selectedSourceID == ITunesPreviewResolver.resolverID,
+                     "Online search must not change Radio's selectedSourceID")
+
+        // Downloading a search result works even if Radio switched sources in the meantime
+        onlineManager.selectSource("netease")
+        await onlineManager.waitForActiveSourceReady()
+        let onlineDownloadFolder = tempDir.appendingPathComponent("online-search-dl", isDirectory: true)
+        try FileManager.default.createDirectory(at: onlineDownloadFolder, withIntermediateDirectories: true)
+        let onlineDownloader = TrackDownloader()
+        var savedFromSearch: URL?
+        onlineDownloader.download(
+            meta: onlineResults[0],
+            to: onlineDownloadFolder,
+            resolvers: onlineRegistry,
+            sources: onlineManager
+        ) { url in
+            savedFromSearch = url
+        }
+        for _ in 0..<80 {
+            if case .downloaded = onlineDownloader.state(for: onlineResults[0].id) { break }
+            if case .failed(let msg) = onlineDownloader.state(for: onlineResults[0].id) {
+                preconditionFailure("Online search download failed: \(msg)")
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(savedFromSearch != nil && FileManager.default.fileExists(atPath: savedFromSearch!.path))
+        onlineSearch.reset()
+        precondition(onlineSearch.phase == .idle && onlineSearch.searchedQuery.isEmpty)
+        print("OnlineSearchStore & on-demand download checks passed")
+
         // YouTube Music's yt-dlp fallback, with YouTube refusing and a stand-in for the command
         let refusing = URLSessionConfiguration.ephemeral
         refusing.protocolClasses = [RefusingYouTube.self]

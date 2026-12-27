@@ -20,11 +20,13 @@ nonisolated struct TrackRow: Identifiable, Hashable {
 struct TrackListView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(PlayerEngine.self) private var player
+    @Environment(ResolverPluginManager.self) private var sources
     @Environment(RadioCoordinator.self) private var radio
     @Environment(AppState.self) private var ui
 
     @State private var selection = Set<String>()
     @State private var cache = RowCache()
+    @State private var onlineSearch = OnlineSearchStore()
 
     /// Everything the rows are built from. Clicking a row or the player
     /// moving on redraws the list, but needn't rebuild and re-sort them.
@@ -62,7 +64,7 @@ struct TrackListView: View {
     private var rows: [TrackRow] {
         let key = RowKey(
             revision: library.revision, item: library.listSelection, openBook: ui.openBook,
-            query: ui.searchText.trimmingCharacters(in: .whitespaces), scope: ui.searchScope,
+            query: trimmedQuery, scope: ui.searchScope,
             sortKey: ui.sortKey, sortAscending: ui.sortAscending, onlyFavorites: ui.onlyFavorites
         )
         if cache.key == key { return cache.rows }
@@ -120,18 +122,34 @@ struct TrackListView: View {
         return ids
     }
 
+    private var trimmedQuery: String {
+        ui.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var showingOnlineSearch: Bool {
+        ui.openBook == nil && !trimmedQuery.isEmpty
+            && onlineSearch.phase != .idle
+            && onlineSearch.searchedQuery == trimmedQuery
+    }
+
     var body: some View {
         let rows = self.rows
         VStack(spacing: 0) {
             if library.collections.isEmpty {
                 emptyLibrary
+            } else if showingOnlineSearch {
+                OnlineSearchView(
+                    search: onlineSearch,
+                    query: trimmedQuery,
+                    scope: ui.searchScope,
+                    localMatchCount: rows.count,
+                    onShowLibrary: { onlineSearch.reset() }
+                )
+            } else if rows.isEmpty {
+                emptyList
+                    .frame(maxHeight: .infinity)
             } else {
-                if rows.isEmpty {
-                    emptyList
-                        .frame(maxHeight: .infinity)
-                } else {
-                    table(rows)
-                }
+                table(rows)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -155,16 +173,27 @@ struct TrackListView: View {
             selection.removeAll()
             ui.openBook = nil
         }
+        .onChange(of: ui.searchText) {
+            if onlineSearch.phase != .idle, trimmedQuery != onlineSearch.searchedQuery {
+                onlineSearch.reset()
+            }
+        }
+        .onChange(of: ui.searchSubmitRequest) {
+            if ui.openBook == nil, !trimmedQuery.isEmpty, (rows.isEmpty || showingOnlineSearch) {
+                onlineSearch.search(query: trimmedQuery, artistOnly: ui.searchScope == .artist, sources: sources)
+            }
+        }
         // Next, Previous and the queue moving on take the selection along.
         .onChange(of: player.currentPath) { _, current in
             if let current, rows.contains(where: { $0.id == current }) { selection = [current] }
         }
-        .onChange(of: ui.openBook) { old, _ in
+        .onChange(of: ui.openBook) { old, new in
+            if new != nil { onlineSearch.reset() }
             // Back out with the book still selected.
             selection = old.map { [$0] } ?? []
         }
         // Shown under the collection name in the toolbar.
-        .onChange(of: summary(rows), initial: true) { ui.listSummary = $1 }
+        .onChange(of: toolbarSummary(rows), initial: true) { ui.listSummary = $1 }
     }
 
     // MARK: Summary
@@ -173,6 +202,22 @@ struct TrackListView: View {
     /// its last rows clear of it.
     private static let playerMargin: CGFloat = 16
     static let playerClearance: CGFloat = 54 + playerMargin + 12
+
+    private func toolbarSummary(_ rows: [TrackRow]) -> String {
+        guard showingOnlineSearch else { return summary(rows) }
+        switch onlineSearch.phase {
+        case .searching:
+            return "Searching \(onlineSearch.selectedSource(from: sources).name)…"
+        case .results(let tracks):
+            return "\(tracks.count) online \(tracks.count == 1 ? "result" : "results")"
+        case .empty:
+            return "No online results"
+        case .failed:
+            return "Online search failed"
+        case .idle:
+            return summary(rows)
+        }
+    }
 
     private func summary(_ rows: [TrackRow]) -> String {
         let noun = ui.openBook == nil ? "song" : "chapter"
@@ -272,8 +317,36 @@ struct TrackListView: View {
 
     @ViewBuilder
     private var emptyList: some View {
-        if !ui.searchText.isEmpty {
-            ContentUnavailableView.search(text: ui.searchText)
+        if !trimmedQuery.isEmpty {
+            if ui.openBook != nil {
+                ContentUnavailableView.search(text: ui.searchText)
+            } else {
+                let sourceName = onlineSearch.selectedSource(from: sources).name
+                ContentUnavailableView {
+                    Label("No Results for \"\(trimmedQuery)\"", systemImage: "magnifyingglass")
+                } description: {
+                    if ui.onlyFavorites {
+                        Text("No matching favorites. Show all songs, or search \(sourceName) to download.")
+                    } else {
+                        Text("Not in \(library.title(for: library.listSelection)). Search \(sourceName) to preview and download.")
+                    }
+                } actions: {
+                    HStack(spacing: 10) {
+                        if ui.onlyFavorites {
+                            Button("Show All Songs") { ui.onlyFavorites = false }
+                                .controlSize(.large)
+                        }
+                        Button {
+                            onlineSearch.search(query: trimmedQuery, artistOnly: ui.searchScope == .artist, sources: sources)
+                        } label: {
+                            Label("Search Online", systemImage: "globe")
+                        }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.large)
+                    }
+                }
+                .padding(.bottom, Self.playerClearance)
+            }
         } else if ui.onlyFavorites {
             ContentUnavailableView {
                 Label("No Favorites Here", systemImage: "star")

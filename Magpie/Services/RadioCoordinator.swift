@@ -23,6 +23,10 @@ final class RadioCoordinator {
 
     func downloadToCurrentFolder(_ remoteID: String) {
         guard let meta = library.remoteMeta(for: remoteID) else { return }
+        downloadToCurrentFolder(meta)
+    }
+
+    func downloadToCurrentFolder(_ meta: RemoteTrackMeta) {
         guard let target = library.currentDownloadTarget(fallbackSeedPath: primarySeedPath) else { return }
         let library = self.library
         downloader.download(
@@ -40,8 +44,12 @@ final class RadioCoordinator {
     }
 
     func canDownloadToCurrentFolder(_ remoteID: String) -> Bool {
-        guard let meta = library.remoteMeta(for: remoteID),
-              downloader.canDownload(meta) else { return false }
+        guard let meta = library.remoteMeta(for: remoteID) else { return false }
+        return canDownloadToCurrentFolder(meta)
+    }
+
+    func canDownloadToCurrentFolder(_ meta: RemoteTrackMeta) -> Bool {
+        guard downloader.canDownload(meta) else { return false }
         return library.currentDownloadTarget(fallbackSeedPath: primarySeedPath) != nil
     }
 

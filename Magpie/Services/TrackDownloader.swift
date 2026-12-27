@@ -37,6 +37,7 @@ final class TrackDownloader {
         let meta: RemoteTrackMeta
         let folder: URL
         let resolvers: ResolverRegistry
+        let sources: ResolverPluginManager?
         let cookiesFromBrowser: String
         let onSaved: (URL) async -> Void
     }
@@ -73,6 +74,7 @@ final class TrackDownloader {
             meta: meta,
             folder: folder,
             resolvers: resolvers,
+            sources: sources,
             cookiesFromBrowser: cookiesFromBrowser,
             onSaved: onSaved
         ))
@@ -92,6 +94,9 @@ final class TrackDownloader {
                     self.pumpQueue()
                 }
                 do {
+                    if let sources = job.sources {
+                        _ = try await sources.resolver(for: job.meta.resolverID)
+                    }
                     let savedURL = try await Self.performDownload(
                         meta: job.meta,
                         destinationFolder: job.folder,
