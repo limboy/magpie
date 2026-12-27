@@ -164,7 +164,7 @@ nonisolated struct InstalledPlugin: Identifiable, Hashable, Sendable {
 }
 
 /// User-facing representation of a selectable Radio music source.
-/// Backed either by the built-in preview resolver or a bundled/internal JS resolver.
+/// Backed either by a built-in resolver (previews, YouTube Music) or a JS one.
 nonisolated struct MusicSource: Identifiable, Hashable, Sendable {
     let id: String
     let name: String

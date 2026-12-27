@@ -98,7 +98,9 @@ final class Radio {
             var tracks: [Track] = []
             var message = "Couldn’t find songs similar to this one."
             do {
-                let songs = try await Self.recommend(from: seeds)
+                let songs = try await YouTubeMusic.shared.stations(for: seeds.map {
+                    YouTubeMusic.Seed(title: $0.title, artist: $0.artist, videoID: $0.videoID)
+                })
                 guard let self, !Task.isCancelled else { return }
                 let picked = Self.pick(count, from: songs, heard: self.heard)
                 tracks = await Self.preferLibrary(picked, library.tracks, folder: folder)
@@ -123,33 +125,6 @@ final class Radio {
     }
 
     // MARK: Recommendations
-
-    /// Stations for each seed, interleaved. Fails only if none of them could be loaded.
-    @concurrent private static func recommend(from seeds: [Track]) async throws -> [YouTubeSong] {
-        let results = await withTaskGroup(of: (Int, Result<[YouTubeSong], Error>).self) { group in
-            for (i, track) in seeds.enumerated() {
-                group.addTask {
-                    do { return (i, .success(try await station(for: track))) } catch { return (i, .failure(error)) }
-                }
-            }
-            return await group.reduce(into: [Int: Result<[YouTubeSong], Error>]()) { $0[$1.0] = $1.1 }
-        }
-        let ordered = seeds.indices.compactMap { results[$0] }
-        let stations = ordered.compactMap { try? $0.get() }
-        if stations.isEmpty, let first = ordered.first { return try first.get() }
-        let longest = stations.map(\.count).max() ?? 0
-        return (0..<longest).flatMap { i in stations.compactMap { $0.indices.contains(i) ? $0[i] : nil } }
-    }
-
-    @concurrent private static func station(for track: Track) async throws -> [YouTubeSong] {
-        let youtube = YouTubeMusic.shared
-        let chinese = YouTubeMusic.hasCJK(track.title + track.artist)
-        if let videoID = track.videoID {
-            return try await youtube.station(for: videoID, chinese: chinese)
-        }
-        guard let song = try await youtube.find(title: track.title, artist: track.artist) else { return [] }
-        return try await youtube.station(for: song.videoID, chinese: chinese)
-    }
 
     /// New songs only, at most two per artist and apart from each other where possible.
     nonisolated private static func pick(_ count: Int, from songs: [YouTubeSong], heard: Set<String>) -> [YouTubeSong] {

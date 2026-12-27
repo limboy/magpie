@@ -4,6 +4,19 @@ import Foundation
 import Network
 import os
 
+/// YouTube when it has no songs and won't play anything.
+nonisolated private final class RefusingYouTube: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"playabilityStatus":{"status":"ERROR","reason":"Not here"}}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 /// Local HTTP server emulating both a Subsonic API + audio stream and a blocked redirect endpoint.
 nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
     private let audioPayload: Data
@@ -413,9 +426,8 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         precondition(TrackDownloader.sanitizedBaseName(for: Track(path: "", title: "A/B:C", artist: "Artist?", album: "", duration: 0, chapters: [])) == "Artist? - A B C")
 
         // yt-dlp is only a fallback, so its absence must not be reported as missing
-        let ytManifest = try ResolverPluginManager.loadManifest(in: sourcesDir.appendingPathComponent("youtube-music"))
-        precondition(ytManifest.optionalCommands == ["yt-dlp"])
-        precondition(manager.availableSources.first(where: { $0.id == "youtube-music" })?.missingDependency == nil)
+        let ytSource = manager.availableSources.first(where: { $0.id == "youtube-music" })
+        precondition(ytSource?.missingDependency == nil && ytSource?.settings.map(\.key) == ["cookiesFromBrowser"])
 
         // Preview clips (e.g. NetEase VIP trials) must not be downloadable
         let previewMeta = RemoteTrackMeta(
@@ -441,6 +453,8 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         let spoofPlugin = spoofManager.plugins.first(where: { $0.id == "youtube-music" })
         precondition(spoofPlugin?.isBundled == false && spoofPlugin?.state.allowProcess == false,
                      "External plugin overriding bundled ID must not inherit allowProcess")
+        precondition(spoofManager.availableSources.filter { $0.id == "youtube-music" }.map(\.name) == ["Spoof"],
+                     "External plugin should take the built-in source's place")
         try? FileManager.default.removeItem(at: spoofDir)
 
         manager.selectSource("netease")
@@ -459,6 +473,35 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
         )
         precondition(activeAfterYTM.map(\.id) == ["youtube-music", ITunesPreviewResolver.resolverID])
         print("Bundled music sources discovery & selection checks passed: \(sourceIDs)")
+
+        // YouTube Music's yt-dlp fallback, with YouTube refusing and a stand-in for the command
+        let refusing = URLSessionConfiguration.ephemeral
+        refusing.protocolClasses = [RefusingYouTube.self]
+        func youTube(_ script: String, browser: String = "") throws -> YouTubeMusicResolver {
+            let command = tempDir.appendingPathComponent("yt-dlp-\(UUID().uuidString)")
+            try "#!/bin/sh\n\(script)\n".write(to: command, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+            return YouTubeMusicResolver(cookiesFromBrowser: browser, ytDlp: command, youTube: YouTubeMusic(configuration: refusing))
+        }
+        let backup = try await youTube(#"printf 'm3u8_native\thttps://a.test/%s\n' "$(echo "$*" | grep -o 'cookies-from-browser safari' | tr ' ' '-')""#, browser: "safari")
+            .resolveStream(externalID: "x")
+        precondition(backup.url.lastPathComponent == "cookies-from-browser-safari" && backup.contentType == "application/vnd.apple.mpegurl")
+        let backupMatches = try await youTube(#"echo '{"entries":[{"id":"x","title":"Song","channel":"Artist - Topic","duration":200}]}'"#)
+            .search(TrackCandidate(title: "Song", artist: "Artist"))
+        precondition(backupMatches.map(\.artist) == ["Artist"] && backupMatches.first?.duration == 200)
+        for (script, expected) in [("echo 'Sign in to confirm' >&2; exit 1", "YouTube requested sign-in"), ("exit 1", "Not here")] {
+            do {
+                _ = try await youTube(script).resolveStream(externalID: "x")
+                preconditionFailure("Expected a failure")
+            } catch { precondition(error.localizedDescription.hasPrefix(expected), error.localizedDescription) }
+        }
+        let started = Date()
+        let slow = Task { try await Command.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["20"], timeout: 20) }
+        try await Task.sleep(for: .milliseconds(200))
+        slow.cancel()
+        let slowResult = await slow.result
+        precondition((try? slowResult.get()) == nil && Date().timeIntervalSince(started) < 5, "Cancelling should stop the command")
+        print("YouTube Music yt-dlp fallback checks passed")
 
         if runLive {
             // Live test NetEase Cloud Music
@@ -488,16 +531,11 @@ nonisolated private final class MockPluginHTTPServer: @unchecked Sendable {
                 precondition(nePlayed, "Expected at least one playable NetEase stream")
             }
 
-            // Live test YouTube Music without yt-dlp: commands are denied here
-            let nativeRuntime = try JSPluginRuntime(
-                manifest: ytManifest,
-                directoryURL: sourcesDir.appendingPathComponent("youtube-music"),
-                initialState: PluginStateRecord(enabled: true, allowProcess: false)
-            )
-            defer { nativeRuntime.invalidate() }
+            // Live test YouTube Music without yt-dlp
+            let native = YouTubeMusicResolver(ytDlp: nil)
             let nativeRegistry = ResolverRegistry()
-            await nativeRegistry.register(JSPluginResolver(runtime: nativeRuntime))
-            let nativeMatches = try await JSPluginResolver(runtime: nativeRuntime).search(TrackCandidate(title: "Yellow", artist: "Coldplay"))
+            await nativeRegistry.register(native)
+            let nativeMatches = try await native.search(TrackCandidate(title: "Yellow", artist: "Coldplay"))
             precondition(!nativeMatches.isEmpty, "Expected YouTube Music search results without yt-dlp")
             let nativeMeta = RemoteTrackMeta(resolverID: "youtube-music", match: nativeMatches[0])
             let nativeStream = try await nativeRegistry.resolveStream(for: nativeMeta)

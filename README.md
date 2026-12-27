@@ -81,7 +81,7 @@ bash scripts/check-shared.sh         # code shared with the iPhone app
 
 ## iPhone app
 
-[`iOS/`](iOS) is a separate iPhone player with its own Xcode project. `Shared/` holds the code both apps use: song matching, `.lrc` parsing and the LRCLIB client. After adding or removing files there, run `xcodegen generate` in the root and in `iOS/`.
+[`iOS/`](iOS) is a separate iPhone player with its own Xcode project. `Shared/` holds the code both apps use: song matching, `.lrc` parsing, and the LRCLIB and YouTube Music clients. After adding or removing files there, run `xcodegen generate` in the root and in `iOS/`.
 
 ## Releasing
 

@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 import Observation
 
-/// Manages Radio music sources. Internally backed by `JSPluginRuntime` resolvers
-/// bundled inside the app (plus optional user resolvers in Application Support),
-/// while presenting a clean single-source selection model to the UI.
+/// Manages Radio music sources, presenting a clean single-source selection model to
+/// the UI. YouTube Music and the previews are built in; the rest are `JSPluginRuntime`
+/// resolvers, bundled inside the app or added by the user in Application Support.
 @Observable
 final class ResolverPluginManager {
     private(set) var plugins: [InstalledPlugin] = []
@@ -47,7 +47,7 @@ final class ResolverPluginManager {
     private static let selectedSourceKey = "radioMusicSource"
     private static let preferLocalKey = "radioPreferLocalLibrary"
     private static let previewFallbackKey = "radioAllowPreviewFallback"
-    private static let builtInOrder = ["youtube-music", "netease", ITunesPreviewResolver.resolverID]
+    private static let builtInOrder = [YouTubeMusicResolver.resolverID, "netease", ITunesPreviewResolver.resolverID]
 
     private static let previewSource = MusicSource(
         id: ITunesPreviewResolver.resolverID,
@@ -60,8 +60,24 @@ final class ResolverPluginManager {
         loadError: nil
     )
 
+    private static let youTubeSource = MusicSource(
+        id: YouTubeMusicResolver.resolverID,
+        name: "YouTube Music",
+        subtitle: "Full tracks from YouTube Music",
+        symbol: "play.rectangle.fill",
+        isPreviewOnly: false,
+        settings: YouTubeMusicResolver.settings,
+        missingDependency: nil,
+        loadError: nil
+    )
+
+    /// A user's own source takes the built-in one's place by using its ID.
+    private var usesBuiltInYouTube: Bool {
+        !plugins.contains { $0.id == YouTubeMusicResolver.resolverID }
+    }
+
     @ObservationIgnored private var savedStates: [String: PluginStateRecord] = [:]
-    @ObservationIgnored private var activeResolvers: [String: JSPluginResolver] = [:]
+    @ObservationIgnored private var activeResolvers: [String: any TrackResolver] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var registrySyncTask: Task<Void, Never>?
 
@@ -86,7 +102,7 @@ final class ResolverPluginManager {
         let oldResolvers = activeResolvers
         activeResolvers.removeAll()
         for (_, resolver) in oldResolvers {
-            resolver.invalidate()
+            (resolver as? JSPluginResolver)?.invalidate()
         }
         let idsToRemove = Array(oldResolvers.keys)
         enqueueRegistryOp { registry in
@@ -96,7 +112,7 @@ final class ResolverPluginManager {
         }
 
         var discoveredByID: [String: InstalledPlugin] = [:]
-        var bundledIDs = Set<String>()
+        var bundledIDs: Set<String> = [YouTubeMusicResolver.resolverID]
 
         // 1. Load built-in sources bundled with the app.
         if let bundledDirectory {
@@ -119,7 +135,7 @@ final class ResolverPluginManager {
         }
 
         // Ensure selectedSourceID refers to an existing source.
-        let validIDs = Set(plugins.map(\.id) + [ITunesPreviewResolver.resolverID])
+        let validIDs = Set(plugins.map(\.id) + [YouTubeMusicResolver.resolverID, ITunesPreviewResolver.resolverID])
         if !validIDs.contains(selectedSourceID) {
             selectedSourceID = ITunesPreviewResolver.resolverID
         }
@@ -144,11 +160,14 @@ final class ResolverPluginManager {
     func setSetting(_ key: String, value: String, for sourceID: String) {
         if let index = plugins.firstIndex(where: { $0.id == sourceID }) {
             plugins[index].state.settings[key] = value
-            activeResolvers[sourceID]?.updateState(plugins[index].state)
+            (activeResolvers[sourceID] as? JSPluginResolver)?.updateState(plugins[index].state)
         }
         var record = savedStates[sourceID] ?? PluginStateRecord()
         record.settings[key] = value
         savedStates[sourceID] = record
+        if sourceID == YouTubeMusicResolver.resolverID, activeResolvers[sourceID] is YouTubeMusicResolver {
+            activateYouTube()
+        }
         scheduleSave()
     }
 
@@ -246,6 +265,10 @@ final class ResolverPluginManager {
         for id in Array(activeResolvers.keys) where id != targetID {
             deactivate(id)
         }
+        if targetID == YouTubeMusicResolver.resolverID, usesBuiltInYouTube {
+            if activeResolvers[targetID] == nil { activateYouTube() }
+            return
+        }
         guard targetID != ITunesPreviewResolver.resolverID,
               let index = plugins.firstIndex(where: { $0.id == targetID }) else {
             return
@@ -257,6 +280,7 @@ final class ResolverPluginManager {
 
     private func rebuildSources() {
         var sources: [MusicSource] = [Self.previewSource]
+        if usesBuiltInYouTube { sources.append(Self.youTubeSource) }
         for plugin in plugins {
             sources.append(MusicSource(
                 id: plugin.id,
@@ -274,6 +298,15 @@ final class ResolverPluginManager {
             let r = Self.sortRank(rhs.id)
             if l != r { return l < r }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private func activateYouTube() {
+        let id = YouTubeMusicResolver.resolverID
+        let resolver = YouTubeMusicResolver(cookiesFromBrowser: settingValue("cookiesFromBrowser", for: id))
+        activeResolvers[id] = resolver
+        enqueueRegistryOp { registry in
+            await registry.register(resolver)
         }
     }
 
@@ -303,9 +336,7 @@ final class ResolverPluginManager {
     }
 
     private func deactivate(_ id: String) {
-        if let resolver = activeResolvers.removeValue(forKey: id) {
-            resolver.invalidate()
-        }
+        (activeResolvers.removeValue(forKey: id) as? JSPluginResolver)?.invalidate()
         enqueueRegistryOp { registry in
             await registry.unregister(id)
         }
@@ -347,7 +378,7 @@ final class ResolverPluginManager {
 
     private static func symbol(for id: String) -> String {
         switch id {
-        case "youtube-music": "play.rectangle.fill"
+        case YouTubeMusicResolver.resolverID: "play.rectangle.fill"
         case "netease": "music.note"
         default: "waveform"
         }

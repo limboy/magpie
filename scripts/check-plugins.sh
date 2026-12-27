@@ -14,7 +14,8 @@ swiftc -swift-version 6 -default-isolation MainActor \
     Magpie/Services/StreamProxyServer.swift Magpie/Services/ITunesPreviewResolver.swift \
     Magpie/Services/ResolverRegistry.swift Magpie/Services/JSPluginRuntime.swift \
     Magpie/Services/JSPluginResolver.swift Magpie/Services/ResolverPluginManager.swift \
-    Magpie/Services/TrackDownloader.swift \
+    Magpie/Services/TrackDownloader.swift Magpie/Services/Command.swift \
+    Magpie/Services/YouTubeMusicResolver.swift Shared/SongMatcher.swift Shared/YouTubeMusic.swift \
     Tests/PluginChecks.swift \
     -o "$CHECK_DIR/check"
 "$CHECK_DIR/check" "$CHECK_DIR/sample.m4a" "$(pwd)/Magpie/Resources/Sources" "$(pwd)/examples/resolvers/subsonic" "$@"

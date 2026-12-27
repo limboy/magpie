@@ -1,7 +1,6 @@
 import AVFoundation
 import Foundation
 import Observation
-import os
 
 nonisolated enum TrackDownloadState: Equatable, Sendable {
     case idle
@@ -68,7 +67,7 @@ final class TrackDownloader {
             return
         }
 
-        let cookiesFromBrowser = sources?.settingValue("cookiesFromBrowser", for: "youtube-music") ?? ""
+        let cookiesFromBrowser = sources?.settingValue("cookiesFromBrowser", for: YouTubeMusicResolver.resolverID) ?? ""
         states[meta.id] = .downloading
         pendingQueue.append(PendingDownload(
             meta: meta,
@@ -136,7 +135,7 @@ final class TrackDownloader {
         defer { try? fm.removeItem(at: tempDir) }
 
         let downloadedFile: URL
-        if meta.resolverID == "youtube-music" {
+        if meta.resolverID == YouTubeMusicResolver.resolverID {
             downloadedFile = try await downloadYouTubeMusic(
                 meta: meta,
                 tempDir: tempDir,
@@ -203,7 +202,7 @@ final class TrackDownloader {
                 failure = error
             }
         }
-        if findExecutable("yt-dlp") == nil, let failure { throw failure }
+        if Command.find("yt-dlp") == nil, let failure { throw failure }
         return try await downloadWithYtDlp(
             videoID: meta.externalID,
             tempDir: tempDir,
@@ -216,10 +215,10 @@ final class TrackDownloader {
         tempDir: URL,
         cookiesFromBrowser: String
     ) async throws -> URL {
-        guard let ytdlp = findExecutable("yt-dlp") else {
+        guard let ytdlp = Command.find("yt-dlp") else {
             throw TrackDownloadError.commandMissing("yt-dlp")
         }
-        let hasFFmpeg = findExecutable("ffmpeg") != nil
+        let hasFFmpeg = Command.find("ffmpeg") != nil
         let outputTemplate = tempDir.appendingPathComponent("audio.%(ext)s").path
 
         var args = [
@@ -239,7 +238,7 @@ final class TrackDownloader {
         }
         args.append("https://music.youtube.com/watch?v=\(videoID)")
 
-        let (status, _, stderr) = try await runProcess(executable: ytdlp, arguments: args, timeout: 180)
+        let (status, _, stderr) = try await Command.run(ytdlp, arguments: args, timeout: 180)
         guard status == 0 else {
             let msg = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw TrackDownloadError.downloadFailed(msg.isEmpty ? "YouTube Music download failed." : msg)
@@ -259,7 +258,7 @@ final class TrackDownloader {
 
         if isHLS {
             if let packed = try await downloadPackedAudio(stream, tempDir: tempDir) { return packed }
-            guard let ffmpeg = findExecutable("ffmpeg") else {
+            guard let ffmpeg = Command.find("ffmpeg") else {
                 throw TrackDownloadError.commandMissing("ffmpeg")
             }
             let outURL = tempDir.appendingPathComponent("audio.m4a")
@@ -269,7 +268,7 @@ final class TrackDownloader {
                 args += ["-headers", headerStr]
             }
             args += ["-i", stream.url.absoluteString, "-vn", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", outURL.path]
-            let (status, _, stderr) = try await runProcess(executable: ffmpeg, arguments: args, timeout: 180)
+            let (status, _, stderr) = try await Command.run(ffmpeg, arguments: args, timeout: 180)
             guard status == 0, FileManager.default.fileExists(atPath: outURL.path) else {
                 throw TrackDownloadError.downloadFailed(stderr.isEmpty ? "Stream download failed." : stderr)
             }
@@ -400,7 +399,7 @@ final class TrackDownloader {
         track: Track,
         tempDir: URL
     ) async -> URL? {
-        guard let ffmpeg = findExecutable("ffmpeg") else { return nil }
+        guard let ffmpeg = Command.find("ffmpeg") else { return nil }
         let ext = input.pathExtension.lowercased()
         guard ["m4a", "mp3", "flac", "mp4"].contains(ext) else { return nil }
 
@@ -427,7 +426,7 @@ final class TrackDownloader {
             }
             args.append(output.path)
 
-            guard let (status, _, _) = try? await runProcess(executable: ffmpeg, arguments: args, timeout: 45),
+            guard let (status, _, _) = try? await Command.run(ffmpeg, arguments: args, timeout: 45),
                   status == 0,
                   FileManager.default.fileExists(atPath: output.path) else {
                 return nil
@@ -545,88 +544,6 @@ final class TrackDownloader {
         case "audio/flac", "audio/x-flac": return "flac"
         case "audio/wav", "audio/x-wav", "audio/wave": return "wav"
         default: return "m4a"
-        }
-    }
-
-    nonisolated private static func findExecutable(_ name: String) -> URL? {
-        let home = NSHomeDirectory()
-        let dirs = ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.deno/bin", "/usr/bin", "/bin"]
-        let fm = FileManager.default
-        for dir in dirs {
-            let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
-            if fm.isExecutableFile(atPath: url.path) { return url }
-        }
-        return nil
-    }
-
-    /// Executes an external process off the Swift Concurrency cooperative thread pool.
-    nonisolated private static func runProcess(
-        executable: URL,
-        arguments: [String],
-        timeout: TimeInterval
-    ) async throws -> (Int32, String, String) {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process()
-                process.executableURL = executable
-                process.arguments = arguments
-
-                var env = ProcessInfo.processInfo.environment
-                let home = NSHomeDirectory()
-                var pathEntries = ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.deno/bin", "/usr/bin", "/bin"]
-                let nvmDir = "\(home)/.nvm/versions/node"
-                if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
-                    for ver in versions.sorted().reversed().prefix(2) {
-                        pathEntries.append("\(nvmDir)/\(ver)/bin")
-                    }
-                }
-                if let existing = env["PATH"], !existing.isEmpty {
-                    pathEntries.append(contentsOf: existing.split(separator: ":").map(String.init))
-                }
-                var deduped: [String] = []
-                var seen = Set<String>()
-                for entry in pathEntries where !entry.isEmpty && seen.insert(entry).inserted {
-                    deduped.append(entry)
-                }
-                env["PATH"] = deduped.joined(separator: ":")
-                process.environment = env
-
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = outPipe
-                process.standardError = errPipe
-
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: error)
-                    return
-                }
-
-                let killer = DispatchWorkItem {
-                    if process.isRunning { process.terminate() }
-                }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-                let errBox = OSAllocatedUnfairLock<Data>(initialState: Data())
-                let errGroup = DispatchGroup()
-                errGroup.enter()
-                DispatchQueue.global().async {
-                    let captured = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    errBox.withLock { $0 = captured }
-                    errGroup.leave()
-                }
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                errGroup.wait()
-                process.waitUntilExit()
-                killer.cancel()
-
-                continuation.resume(returning: (
-                    process.terminationStatus,
-                    String(data: outData, encoding: .utf8) ?? "",
-                    String(data: errBox.withLock { $0 }, encoding: .utf8) ?? ""
-                ))
-            }
         }
     }
 }

@@ -60,20 +60,18 @@ actor YouTubeMusic {
     private var visitor: String?
     private var streams: [String: Task<Stream, Error>] = [:]
 
+    private let session: URLSession
+
     /// Without cookies, so requests carry only the visitor they were given.
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        return URLSession(configuration: config)
-    }()
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        session = URLSession(configuration: configuration)
+    }
 
     // MARK: Songs
 
-    /// The best match for a song, preferring one with the same title over the top hit.
-    func find(title: String, artist: String) async throws -> YouTubeSong? {
-        let query = [artist, title].filter { !$0.isEmpty }.joined(separator: " ")
-        guard !query.isEmpty else { return nil }
+    func search(_ query: String) async throws -> [YouTubeSong] {
         let body = try await music("search", [
             "query": query,
             "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA==",   // songs only
@@ -82,15 +80,77 @@ actor YouTubeMusic {
         var songs: [YouTubeSong] = []
         Self.walk(body) { key, node in
             guard key == "musicResponsiveListItemRenderer" else { return true }
-            if let song = Self.searchResult(node) { songs.append(song) }
+            if let song = Self.searchResult(node), !songs.contains(where: { $0.videoID == song.videoID }) {
+                songs.append(song)
+            }
             return false
         }
+        return Array(songs.prefix(10))
+    }
+
+    /// The best match for a song.
+    func find(title: String, artist: String) async throws -> YouTubeSong? {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = [artist, title].filter { !$0.isEmpty }.joined(separator: " ")
+        guard !query.isEmpty else { return nil }
+        var songs = try await search(query)
+        if songs.isEmpty, !artist.isEmpty, !title.isEmpty { songs = try await search(title) }
+        return Self.bestMatch(in: songs, title: title, artist: artist)
+    }
+
+    /// Prefers a song with the same title over the top hit, unless it's someone else's: a cover, say. The
+    /// top hit tells who the artist is when the names can't be compared, like "宇多田ヒカル" and "Hikaru Utada".
+    static nonisolated func bestMatch(in songs: [YouTubeSong], title: String, artist: String) -> YouTubeSong? {
+        guard let top = songs.first else { return nil }
         let wanted = SongMatcher.title(title)
-        return songs.prefix(5).first { SongMatcher.title($0.title) == wanted } ?? songs.first
+        let named = songs.prefix(5).filter { SongMatcher.title($0.title) == wanted }
+        if artist.isEmpty { return named.first ?? top }
+        return named.first { SongMatcher.sameArtist($0.artist, 0, artist, 0) }
+            ?? named.first { SongMatcher.sameArtist($0.artist, 0, top.artist, 0) }
+            ?? top
+    }
+
+    /// A song to build a station around. Looked up when its `videoID` isn't known.
+    nonisolated struct Seed: Sendable {
+        let title: String
+        let artist: String
+        var videoID: String?
+    }
+
+    /// Stations for each seed, interleaved, without the seeds. Fails only if none of them could be loaded.
+    func stations(for seeds: [Seed]) async throws -> [YouTubeSong] {
+        typealias Station = (seed: String, songs: [YouTubeSong])
+        let results = await withTaskGroup(of: (Int, Result<Station?, Error>).self) { group in
+            for (i, seed) in seeds.enumerated() {
+                group.addTask {
+                    do { return (i, .success(try await self.station(for: seed))) } catch { return (i, .failure(error)) }
+                }
+            }
+            var results: [Int: Result<Station?, Error>] = [:]
+            for await (i, result) in group { results[i] = result }
+            return results
+        }
+        let ordered = seeds.indices.compactMap { results[$0] }
+        let loaded = ordered.compactMap { try? $0.get() }
+        if loaded.isEmpty, case .failure(let error)? = ordered.first { throw error }
+
+        var seen = Set(loaded.map(\.seed))
+        let longest = loaded.map(\.songs.count).max() ?? 0
+        return (0..<longest)
+            .flatMap { i in loaded.compactMap { $0.songs.indices.contains(i) ? $0.songs[i] : nil } }
+            .filter { seen.insert($0.videoID).inserted }
+    }
+
+    private func station(for seed: Seed) async throws -> (seed: String, songs: [YouTubeSong])? {
+        var videoID = seed.videoID
+        if videoID == nil { videoID = try await find(title: seed.title, artist: seed.artist)?.videoID }
+        guard let videoID else { return nil }
+        return (videoID, try await station(for: videoID, chinese: Self.hasCJK(seed.title + seed.artist)))
     }
 
     /// The station YouTube Music would play after this song.
-    func station(for videoID: String, chinese: Bool) async throws -> [YouTubeSong] {
+    private func station(for videoID: String, chinese: Bool) async throws -> [YouTubeSong] {
         let body = try await music("next", [
             "videoId": videoID,
             "playlistId": "RDAMVM\(videoID)",
@@ -114,7 +174,7 @@ actor YouTubeMusic {
             }
         }
         collect(body)
-        return songs.filter { $0.videoID != videoID }
+        return songs
     }
 
     // MARK: Streams
@@ -127,7 +187,7 @@ actor YouTubeMusic {
             if streams[videoID] == task { streams[videoID] = nil }
         }
         if let task = streams[videoID] { return try await task.value }
-        let task = Task { try await resolve(videoID) }
+        let task = Task { try await freshStream(for: videoID) }
         streams[videoID] = task
         do {
             return try await task.value
@@ -142,25 +202,47 @@ actor YouTubeMusic {
         streams[videoID] = nil
     }
 
-    private func resolve(_ videoID: String) async throws -> Stream {
-        var reason = "This song isn’t available."
-        for attempt in 0..<4 {
-            if visitor == nil {
-                _ = try? await music("next", ["videoId": videoID], chinese: false)
+    /// Asks YouTube again, whatever `stream(for:)` has cached.
+    ///
+    /// `fallback` is another way to get the stream, tried once when YouTube says no, or when its bot
+    /// check doesn't pass right away. It returns nil if it can't help, and throws only what the user
+    /// should be told instead.
+    func freshStream(for videoID: String, fallback: (@Sendable () async throws -> Stream?)? = nil) async throws -> Stream {
+        var fallback = fallback
+        var advice: Error?
+        var attempt = 0
+        while true {
+            let failure: Error
+            do { return try await askForStream(videoID) } catch { failure = error }
+            try Task.checkCancellation()
+
+            var isBotCheck = false
+            if case Failure.botCheck = failure { isBotCheck = true }
+            if let last = fallback, !isBotCheck || attempt >= 1 {
+                fallback = nil
+                do { if let stream = try await last() { return stream } } catch { advice = error }
+                try Task.checkCancellation()
             }
-            let body = try await player(videoID)
-            let status = body["playabilityStatus"] as? [String: Any]
-            if status?["status"] as? String == "OK" {
-                return try await audio(in: body)
-            }
-            reason = status?["reason"] as? String ?? reason
             // YouTube's bot check comes in short bursts, so wait it out, then try as someone new.
-            guard status?["status"] as? String == "LOGIN_REQUIRED", reason.contains("bot") else { break }
-            guard attempt < 3 else { throw Failure.botCheck }
+            guard isBotCheck, attempt < 3 else { throw advice ?? failure }
             try await Task.sleep(for: .seconds(attempt + 1))
-            if attempt == 1 { visitor = nil }
+            if attempt >= 1 { visitor = nil }
+            attempt += 1
         }
-        throw Failure.unavailable(reason)
+    }
+
+    private func askForStream(_ videoID: String) async throws -> Stream {
+        if visitor == nil {
+            _ = try? await music("next", ["videoId": videoID], chinese: false)
+        }
+        let body = try await player(videoID)
+        let status = body["playabilityStatus"] as? [String: Any]
+        if status?["status"] as? String == "OK" { return try await audio(in: body) }
+        let reason = status?["reason"] as? String ?? ""
+        if status?["status"] as? String == "LOGIN_REQUIRED", reason.contains(/\bbot\b/.ignoresCase()) {
+            throw Failure.botCheck
+        }
+        throw Failure.unavailable(reason.isEmpty ? "This song isn’t available." : reason)
     }
 
     private func audio(in body: [String: Any]) async throws -> Stream {
@@ -170,7 +252,11 @@ actor YouTubeMusic {
 
         // 128 kbps AAC, or the low-bitrate version.
         let formats = data["adaptiveFormats"] as? [[String: Any]] ?? []
-        let format = [140, 139].lazy.compactMap { itag in formats.first { $0["itag"] as? Int == itag } }.first
+        let format = [140, 139].lazy.compactMap { itag -> [String: Any]? in
+            let matches = formats.filter { $0["itag"] as? Int == itag && $0["url"] != nil }
+            // Dubbed videos list several languages; the original is the default.
+            return matches.first { ($0["audioTrack"] as? [String: Any])?["audioIsDefault"] as? Bool == true } ?? matches.first
+        }.first
         let formatURL = (format?["url"] as? String).flatMap(URL.init(string:))
         let size = (format?["contentLength"] as? String).flatMap(Int64.init) ?? 0
         let file = formatURL.flatMap { size > 0 ? File(url: $0, size: size) : nil }
@@ -295,14 +381,18 @@ actor YouTubeMusic {
     }
 
     private static func string(_ text: Any?) -> String {
-        runs(text).compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = (text as? [String: Any])?["simpleText"] as? String
+        return (plain ?? runs(text).compactMap { $0["text"] as? String }.joined()).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func searchResult(_ node: [String: Any]) -> YouTubeSong? {
-        guard let videoID = (node["playlistItemData"] as? [String: Any])?["videoId"] as? String else { return nil }
         let columns = (node["flexColumns"] as? [[String: Any]] ?? []).map {
             ($0["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"]
         }
+        let linked = columns.lazy.flatMap(runs).compactMap { run in
+            ((run["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["videoId"] as? String
+        }.first
+        guard let videoID = (node["playlistItemData"] as? [String: Any])?["videoId"] as? String ?? linked else { return nil }
         guard let first = columns.first else { return nil }
         let title = string(first)
         guard !title.isEmpty else { return nil }
@@ -322,7 +412,13 @@ actor YouTubeMusic {
         let type = (configs?["watchEndpointMusicConfig"] as? [String: Any])?["musicVideoType"] as? String
         guard type == nil || type == "MUSIC_VIDEO_TYPE_ATV" else { return nil }
 
-        let credit = byline(runs(node["longBylineText"]))
+        let long = runs(node["longBylineText"])
+        let text = long.isEmpty ? runs(node["shortBylineText"]) : long
+        // Only videos count views and likes.
+        guard !text.contains(where: { ($0["text"] as? String ?? "").contains(/\d.*(?:views?|likes?|次观看|人赞)/.ignoresCase()) }) else {
+            return nil
+        }
+        let credit = byline(text)
         return YouTubeSong(videoID: videoID, title: title, artist: credit.artist, album: credit.album,
                            duration: seconds(string(node["lengthText"])), artwork: artwork(node["thumbnail"]))
     }
@@ -334,16 +430,24 @@ actor YouTubeMusic {
         for part in parts {
             let text = part.compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespaces)
             if text.isEmpty || text.wholeMatch(of: /\d{4}年?/) != nil { continue }
+            if text.wholeMatch(of: /(?:song|video|single|ep)|[\d.]+[KMB]?\s+plays?/.ignoresCase()) != nil { continue }
             let length = seconds(text)
             if length > 0 { duration = length; continue }
 
-            let isAlbum = part.contains { run in
+            let pageType = part.lazy.compactMap { run -> String? in
                 let browse = (run["navigationEndpoint"] as? [String: Any])?["browseEndpoint"] as? [String: Any]
                 let configs = browse?["browseEndpointContextSupportedConfigs"] as? [String: Any]
-                let config = configs?["browseEndpointContextMusicConfig"] as? [String: Any]
-                return config?["pageType"] as? String == "MUSIC_PAGE_TYPE_ALBUM"
+                return (configs?["browseEndpointContextMusicConfig"] as? [String: Any])?["pageType"] as? String
+            }.first
+            if pageType == "MUSIC_PAGE_TYPE_ALBUM" {
+                album = text
+            } else if artist.isEmpty {
+                artist = text
+            } else if pageType == "MUSIC_PAGE_TYPE_ARTIST" {
+                artist += ", " + text
+            } else if album.isEmpty {
+                album = text
             }
-            if isAlbum { album = text } else if artist.isEmpty { artist = text }
         }
         return (artist, album, duration)
     }
