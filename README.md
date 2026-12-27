@@ -1,27 +1,52 @@
 # Magpie
 
-A native macOS 26+ audio player for your local library, written in SwiftUI + AVFoundation.
+A native macOS 26+ audio player for your local library, with a radio that finds similar songs. Written in SwiftUI + AVFoundation.
 
 ![](assets/s1.jpg)
 ![](assets/s2.jpg)
 
 ## Two modes
 
-- **List mode**: collections in the sidebar and a song table. The toolbar holds transport controls, an Apple Music–style "LCD" (artwork, title, progress), a filter/sort menu (All Songs / Only Favorites, sort by any column) and "Find in Songs" search.
+- **List mode**: collections and their folders in the sidebar, a song table, and a floating player bar with transport controls, artwork, progress, Radio, Up Next and lyrics. The toolbar has a filter/sort menu (All Songs / Only Favorites, sort order) and search, which can look in everything or just titles, artists or albums.
 - **Player mode**: a full-window player with large artwork, synced lyrics (click a line to seek), and a backdrop tinted by the artwork.
 
-Switch modes with ⇧⌘F, the toolbar button, or a click on the LCD artwork. Each mode keeps its own window size.
+Switch modes with ⇧⌘F, or click the artwork in the player bar to open the player and its close button to go back. Each mode keeps its own window size.
 
 ## Features
 
 - Add folders as collections (⌘O or drag & drop). Folders are watched live with FSEvents: added, renamed, deleted and retagged files show up within about a second. ⌘R forces a full rescan.
+- Browse a collection's subfolders as a collapsible tree in the sidebar.
 - Reads title, artist, album, duration and artwork, falling back to `cover.jpg`/`folder.jpg` next to the files. Metadata is cached.
 - Lyrics: a sidecar `.lrc` first, then [LRCLIB](https://lrclib.net). Lyrics are cached on disk.
 - Audiobooks (`.m4b`/`.m4a` with embedded chapters) work like folders: double-click to open one (⌘[ to go back), and its chapters are plain tracks there, queued only with each other. A collection's own queue skips books. A book resumes in the chapter you left it; play counts belong to the whole book, while the book and each chapter are starred separately (starred chapters show up in Favorites).
-- Favorites, play counts, shuffle, repeat (all/one).
+- Radio: endless similar songs from any song or selection (see [Radio](#radio)).
+- Up Next: Play Next and Add to Queue from a song's context menu.
+- Favorites, play counts, shuffle, repeat (all/one), playback speed (0.5×–2×).
+- Right-click the table header to choose columns; Get Info shows a song's details.
 - Reopens the last song where you left off. Long tracks (≥10 min) remember their position.
 - Now Playing / Control Center integration and media keys.
-- Shortcuts: Space play/pause · ⌘←/→ previous/next · ⇧⌘←/→ ±15s · ⌘↑/↓ volume · ⌘L favorite · ⌘U lyrics (in the player) · ⌘F search.
+- Shortcuts: Space play/pause · ⌘←/→ previous/next · ⇧⌘←/→ ±15s · ⌘↑/↓ volume · ⌘L favorite · ⌘U lyrics · ⌘F search · ⌘, settings.
+- Formats: MP3, AAC/M4A/M4B, ALAC, FLAC, WAV, AIFF, CAF. OGG isn't supported by AVFoundation.
+
+## Radio
+
+Right-click one or more songs and choose **Start Radio**, or click the Radio button in the player bar. Magpie queues similar songs and keeps adding more as you listen. Stopping Radio brings back the queue you had before.
+
+Songs already in your library play from your own files (you can turn this off). The rest come from the source chosen in Settings (⌘,):
+
+| Source | Plays | Needs |
+| --- | --- | --- |
+| Apple Music Preview (default) | 30-second previews | Nothing |
+| YouTube Music | Full tracks | [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`brew install yt-dlp`) |
+| NetEase Cloud Music (网易云音乐) | Full tracks | Nothing; a `MUSIC_U` cookie for VIP songs and lossless |
+
+**Check Connection** in Settings tests the selected source. Full tracks can be downloaded into the current folder; with `ffmpeg` installed, they're saved with tags and artwork. Previews can't be downloaded.
+
+### Custom sources
+
+A source is a folder with a `plugin.json` manifest and a JavaScript file that exports `search` and `stream`, and optionally `recommend`. Put it in `~/Library/Application Support/com.limboy.magpie/resolvers/`, restart Magpie, and select it in Settings. A source's script can only reach the hosts listed in its manifest, and custom sources can't run commands.
+
+[`examples/resolvers/subsonic`](examples/resolvers/subsonic) is a working example for Navidrome and other Subsonic servers.
 
 ## Download
 
@@ -31,10 +56,22 @@ Magpie requires macOS 26 or later. Once installed, it can check for future updat
 
 ## Build
 
+Requires Xcode 26 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
+
 ```bash
 xcodegen generate
 xcodebuild -project Magpie.xcodeproj -scheme Magpie -configuration Debug -derivedDataPath build build
 open build/Build/Products/Debug/Magpie.app
+```
+
+The checks in `Tests/` are standalone programs, each compiled and run by its own script. All but `check-radio.sh` need `ffmpeg`.
+
+```bash
+bash scripts/check-playback.sh       # player, queue and radio sessions
+bash scripts/check-chapters.sh       # audiobook chapters
+bash scripts/check-radio.sh          # recommendations and track matching
+bash scripts/check-plugins.sh        # radio sources
+bash scripts/check-remote-stream.sh  # streaming
 ```
 
 ## Releasing
@@ -51,11 +88,9 @@ The workflow needs these repository secrets: `CSC_LINK` (the Developer ID Applic
 
 `LOCAL=1 scripts/release.sh …` builds and publishes from your Mac instead, signing updates with the Sparkle key in your Keychain; set `DEVELOPER_ID` and the `APPLE_API_*` variables to sign and notarize too. `scripts/build-release.sh` alone builds into `dist/` without touching git or GitHub.
 
-Formats: MP3, AAC/M4A/M4B, ALAC, FLAC, WAV, AIFF, CAF. OGG isn't supported by AVFoundation.
-
 ## License
 
 Magpie is licensed under the [MIT License](LICENSE).
 Copyright © 2026 Limboy.
 
-Magpie uses [Sparkle](https://sparkle-project.org) (MIT) for software updates and [LRCLIB](https://lrclib.net) for lyrics.
+Magpie uses [Sparkle](https://sparkle-project.org) (MIT) for software updates, [LRCLIB](https://lrclib.net) for lyrics, and the Deezer and iTunes Search APIs for Radio recommendations and previews.
